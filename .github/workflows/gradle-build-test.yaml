@@ -457,6 +457,14 @@ on:
           One line from grype-scan-action saying why the gate is or is
           not armed; empty when the scan did not run.
         value: ${{ jobs.grype.outputs.gate_reason }}
+      grype_provenance_source:
+        description: >-
+          JSON object from grype-scan-action mapping each scanned SBOM
+          to the classifier that sorted its findings into direct and
+          transitive: 'sbom-graph' when it read the document's
+          dependency graph, 'file' or 'none' otherwise; empty when the
+          scan did not run.
+        value: ${{ jobs.grype.outputs.provenance_source }}
       grype_dependencies_changed:
         description: >-
           The dependency-change verdict the Grype job received: 'true'
@@ -1364,6 +1372,7 @@ jobs:
     outputs:
       gate_active: ${{ steps.grype-audit.outputs.gate-active }}
       gate_reason: ${{ steps.grype-audit.outputs.gate-reason }}
+      provenance_source: ${{ steps.grype-audit.outputs.provenance-source }}
       # The verdict as the audit step receives it; see there.
       # yamllint disable-line rule:line-length
       dependencies_changed: ${{ needs.repository-metadata.result == 'success' && needs.repository-metadata.outputs.dependencies_changed || '' }}

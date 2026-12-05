@@ -73,6 +73,7 @@ jobs:
       # mvn_profiles: ''              # comma-separated Maven profiles
       # mvn_params: ''                # extra mvn parameters
       # sbom_enabled: true            # false skips SBOM generation
+      # sbom_source: 'generate'       # 'build' merges module BOMs
       # grype_enabled: true           # false skips the Grype scan
       # harden_runner_egress: 'block' # 'block' (default) or 'audit'
       # build_timeout_minutes: 45     # raise for large reactors

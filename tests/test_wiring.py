@@ -107,6 +107,11 @@ WIRING = "${{ inputs.checkout_submodules }}"
 LANES = (MAVEN, GRADLE, MERGE)
 
 SBOM_STEP = "Generate SBOM"
+SBOM_MERGE = "Merge module SBOMs"
+SBOM_SOURCE_STEP = "Validate sbom_source"
+GENERATES = "inputs.sbom_source == 'generate'"
+MERGES = "inputs.sbom_source == 'build'"
+SKIP_NOT_DEPLOYED = "-Dcyclonedx.skipNotDeployed=false"
 SBOM_UPLOAD = "Upload SBOM artifacts"
 M2REPO_UNPACK = "Unpack the m2repo"
 M2REPO_PACK = "Pack the m2repo"
@@ -162,6 +167,7 @@ CLOSE = " }}"
 ZIZMOR_CONFIG = ".github/zizmor.yml"
 PLACEHOLDER = re.compile(r"@0{40}$")
 
+WORKSPACE = "/home/runner/work/repo/repo"
 SELF = "example-org/example-repo"
 VERSION = "org/example/core/1.0.0-SNAPSHOT"
 SNAPSHOT_JAR = f"{VERSION}/core-1.0.0-20260101.000000-1.jar"
@@ -197,12 +203,21 @@ class SbomPomGuard(GuardCase):
 
     step = POM_GUARD
 
+    def run_guard(self, cwd: Path | None = None, **env: str) -> Verdict:
+        """Run the guard with the lane's default path_prefix."""
+        return super().run_guard(
+            cwd, **{"PATH_PREFIX": ".", "GITHUB_WORKSPACE": WORKSPACE, **env}
+        )
+
     def test_accepts_the_root_pom(self) -> None:
-        """The default and each spelling of the root POM pass."""
-        for pom in ("", "pom.xml", "./pom.xml", "././pom.xml"):
-            with self.subTest(pom=pom):
-                verdict = self.run_guard(MVN_POM_FILE=pom)
-                self.assert_passes(verdict, f"POM guard accepts '{pom}'")
+        """The default and each spelling of the root POM pass either source."""
+        for source in ("generate", "build"):
+            for pom in ("", "pom.xml", "./pom.xml", "././pom.xml"):
+                with self.subTest(source=source, pom=pom):
+                    verdict = self.run_guard(
+                        MVN_POM_FILE=pom, SBOM_SOURCE=source
+                    )
+                    self.assert_passes(verdict, f"POM guard accepts '{pom}'")
 
     def test_rejects_any_other_pom(self) -> None:
         """A POM in a subdirectory, under another name or as a directory fails.
@@ -211,17 +226,73 @@ class SbomPomGuard(GuardCase):
         """
         for pom in ("core/pom.xml", "build-pom.xml", "pom.xml/"):
             with self.subTest(pom=pom):
-                verdict = self.run_guard(MVN_POM_FILE=pom)
+                verdict = self.run_guard(
+                    MVN_POM_FILE=pom, SBOM_SOURCE="generate"
+                )
                 self.assert_fails(verdict, f"POM guard rejects '{pom}'")
+
+    def test_merge_reads_the_pom_the_build_runs(self) -> None:
+        """Under 'build' any POM passes, handed on relative to the workspace.
+
+        It joins path_prefix and mvn_pom_file as maven-build-action does,
+        and drops the workspace from an absolute path_prefix, which the
+        merge would refuse.
+        """
+        for prefix, pom, expected in (
+            (".", "", "pom.xml"),
+            (".", "./core//pom.xml", "core/pom.xml"),
+            ("reactor", "build-pom.xml", "reactor/build-pom.xml"),
+            ("reactor/..", "", "pom.xml"),
+            ("a/../b", "../c/pom.xml", "c/pom.xml"),
+            (WORKSPACE, "", "pom.xml"),
+            (f"{WORKSPACE}/", "core/pom.xml", "core/pom.xml"),
+            (f"{WORKSPACE}/reactor", "pom.xml", "reactor/pom.xml"),
+            (f"{WORKSPACE}/../repo", "pom.xml", "pom.xml"),
+        ):
+            with self.subTest(prefix=prefix, pom=pom):
+                verdict = self.run_guard(
+                    PATH_PREFIX=prefix, MVN_POM_FILE=pom, SBOM_SOURCE="build"
+                )
+                self.assert_passes(verdict, f"POM guard accepts '{pom}'")
+                self.assertEqual(verdict.value("merge_pom_file"), expected)
+
+    def test_merge_rejects_a_pom_outside_the_workspace(self) -> None:
+        """Under 'build' a POM that resolves outside the workspace fails."""
+        for prefix, pom in (
+            ("/elsewhere", ""),
+            (f"{WORKSPACE}-other", ""),
+            ("", ""),
+            ("../outside", ""),
+            (".", "../pom.xml"),
+            ("a", "../../pom.xml"),
+            (f"{WORKSPACE}/../outside", ""),
+            (WORKSPACE, "/.."),
+            (".", "."),
+        ):
+            with self.subTest(prefix=prefix, pom=pom):
+                verdict = self.run_guard(
+                    PATH_PREFIX=prefix, MVN_POM_FILE=pom, SBOM_SOURCE="build"
+                )
+                self.assert_fails(verdict, f"POM guard rejects '{prefix}'")
+                self.assertEqual(verdict.output, "")
 
     def test_rejects_a_line_break(self) -> None:
         """A line break fails without starting a workflow command."""
-        verdict = self.run_guard(MVN_POM_FILE="x\n::warning::injected")
-        self.assert_fails(verdict, "POM guard rejects a line break")
-        self.assertFalse(
-            verdict.warned(),
-            "POM guard let a line break start a workflow command",
-        )
+        for source, name in (
+            ("generate", "MVN_POM_FILE"),
+            ("build", "MVN_POM_FILE"),
+            ("build", "PATH_PREFIX"),
+        ):
+            with self.subTest(source=source, name=name):
+                verdict = self.run_guard(
+                    None,
+                    **{name: "x\n::warning::injected", "SBOM_SOURCE": source},
+                )
+                self.assert_fails(verdict, "POM guard rejects a line break")
+                self.assertFalse(
+                    verdict.warned(),
+                    "POM guard let a line break start a workflow command",
+                )
 
 
 class SbomEnvironmentGuard(GuardCase):
@@ -273,6 +344,9 @@ class SbomEnvironmentGuard(GuardCase):
             '{"cyclonedx_cli_version": "x"}',
             '{"PYTHON_CMD": "x"}',
             '{"Image_Archive_Directory": "x"}',
+            '{"merge_root_name": "x"}',
+            '{"merge_pom_file": "x"}',
+            '{"MERGE_MISSING_POLICY": "warn"}',
         ):
             with self.subTest(value=value):
                 verdict = self.run_guard(ENV_VARS=value)
@@ -472,7 +546,9 @@ class MergeEnvironmentGuard(GuardCase):
                 '{"my_flag": "1"}',
             ):
                 with self.subTest(sbom=sbom, value=value):
-                    verdict = self.run_guard(ENV_VARS=value, SBOM_ENABLED=sbom)
+                    verdict = self.run_guard(
+                        ENV_VARS=value, SBOM_RESOLVES=sbom
+                    )
                     self.assert_passes(
                         verdict,
                         f"merge guard (sbom {sbom}) accepts"
@@ -501,7 +577,9 @@ class MergeEnvironmentGuard(GuardCase):
                 '{"maven_arg\\u017f": "-f x"}',
             ):
                 with self.subTest(sbom=sbom, value=value):
-                    verdict = self.run_guard(ENV_VARS=value, SBOM_ENABLED=sbom)
+                    verdict = self.run_guard(
+                        ENV_VARS=value, SBOM_RESOLVES=sbom
+                    )
                     self.assert_fails(
                         verdict, f"merge guard (sbom {sbom}) rejects {value}"
                     )
@@ -511,11 +589,11 @@ class MergeEnvironmentGuard(GuardCase):
         """The SBOM step's own names fail only with the SBOM on."""
         for value in ('{"JAVA_VERSION": "8"}', '{"syft_cmd": "x"}'):
             with self.subTest(value=value):
-                verdict = self.run_guard(ENV_VARS=value, SBOM_ENABLED="true")
+                verdict = self.run_guard(ENV_VARS=value, SBOM_RESOLVES="true")
                 self.assert_fails(
                     verdict, f"merge guard (sbom true) rejects {value}"
                 )
-                verdict = self.run_guard(ENV_VARS=value, SBOM_ENABLED="false")
+                verdict = self.run_guard(ENV_VARS=value, SBOM_RESOLVES="false")
                 self.assert_passes(
                     verdict, f"merge guard (sbom false) accepts {value}"
                 )
@@ -531,11 +609,11 @@ class MergeEnvironmentGuard(GuardCase):
             '{"python_version": "3"}',
         ):
             with self.subTest(value=value):
-                verdict = self.run_guard(ENV_VARS=value, SBOM_ENABLED="true")
+                verdict = self.run_guard(ENV_VARS=value, SBOM_RESOLVES="true")
                 self.assert_fails(
                     verdict, f"merge guard (sbom true) rejects {value}"
                 )
-                verdict = self.run_guard(ENV_VARS=value, SBOM_ENABLED="false")
+                verdict = self.run_guard(ENV_VARS=value, SBOM_RESOLVES="false")
                 self.assert_passes(
                     verdict, f"merge guard (sbom false) accepts {value}"
                 )
@@ -786,6 +864,240 @@ class JdkCheckWiring(ContractCase):
         self.assert_check_fails(
             self.check_copy, GRADLE, workflow, JDK_PLACEMENTS[3]
         )
+
+
+@needs_runner_tools
+class SbomSourceValidation(ContractCase):
+    """Both Maven lanes: sbom_source accepts its two values alone."""
+
+    def check(self, workflow: str, job: str) -> None:
+        """Run each lane's step on good and bad values."""
+        script = run_of(load_workflow(workflow), job, SBOM_SOURCE_STEP)
+        for value in ("generate", "build"):
+            with self.subTest(workflow=workflow, value=value):
+                verdict = run_script(script, {"SBOM_SOURCE": value})
+                self.assert_passes(verdict, f"{workflow} accepts {value}")
+        for value in ("", "Build", "merge", "build "):
+            with self.subTest(workflow=workflow, value=value):
+                verdict = run_script(script, {"SBOM_SOURCE": value})
+                self.assert_fails(verdict, f"{workflow} rejects '{value}'")
+
+    def test_verify_lane(self) -> None:
+        """The verify lane validates sbom_source."""
+        self.check(MAVEN, "gerrit-validate")
+
+    def test_merge_lane(self) -> None:
+        """The merge lane validates sbom_source."""
+        self.check(MERGE, "validate")
+
+
+class SbomSourceWiring(ContractCase):
+    """Both Maven lanes: sbom_source picks one SBOM path.
+
+    Under 'generate' the guards, settings and generate step run as
+    before; under 'build' only the merge runs, and the upload takes
+    either. A guard left running under 'build' would reject a POM or
+    environment the merge cannot misread; a generate step left running
+    would overwrite the merge.
+    """
+
+    def check_paths(self, workflow: Workflow, name: str) -> None:
+        """Fail unless each SBOM step is gated on its own source."""
+        build = job_of(workflow, "build")
+        gated = [SBOM_STEP]
+        if name == MAVEN:
+            gated += [ENV_GUARD, "Install Maven global settings"]
+        for step in gated:
+            self.assertIn(
+                GENERATES,
+                text(step_of(build, step).get("if")),
+                f"{name}: '{step}' runs under sbom_source: build",
+            )
+        guard = step_of(build, POM_GUARD)
+        self.assertNotIn(
+            "sbom_source",
+            text(guard.get("if")),
+            f"{name}: '{POM_GUARD}' skips the merge's POM check",
+        )
+        self.assertEqual(
+            text(guard.get("env", {}).get("SBOM_SOURCE")),
+            "${{ inputs.sbom_source }}",
+            f"{name}: '{POM_GUARD}' cannot tell the sources apart",
+        )
+        maven = step_with_id(build, "build")
+        self.assertIsNotNone(maven, f"{name}: no step with id 'build'")
+        assert maven is not None
+        params = text(with_of(maven).get("mvn-params"))
+        self.assertIn(
+            f"{MERGES} && '{SKIP_NOT_DEPLOYED} '",
+            params,
+            f"{name}: the build leaves deploy-skipped modules without a"
+            " BOM under sbom_source: build",
+        )
+        self.assertLess(
+            params.index(SKIP_NOT_DEPLOYED),
+            params.index("inputs.mvn_params"),
+            f"{name}: mvn_params cannot override {SKIP_NOT_DEPLOYED}",
+        )
+        expand = step_with_id(build, "expand")
+        if expand is not None:
+            self.assertEqual(
+                text(expand.get("env", {}).get("MVN_PARAMS")),
+                params,
+                f"{name}: the metadata fetch reads the reactor with other"
+                " parameters than the deploy",
+            )
+        merge = step_of(build, SBOM_MERGE)
+        self.assertIn(
+            MERGES,
+            text(merge.get("if")),
+            f"{name}: '{SBOM_MERGE}' runs under sbom_source: generate",
+        )
+        self.assertEqual(
+            text(with_of(merge).get("mode")),
+            "merge",
+            f"{name}: '{SBOM_MERGE}' does not use merge mode",
+        )
+        self.assertEqual(
+            text(with_of(merge).get("merge_root_name")),
+            "${{ inputs.repository || github.repository }}",
+            f"{name}: '{SBOM_MERGE}' names the caller, not the project built",
+        )
+        self.assertEqual(
+            text(with_of(merge).get("merge_pom_file")),
+            "${{ steps.pom-guard.outputs.merge_pom_file }}",
+            f"{name}: '{SBOM_MERGE}' reads another reactor than the build",
+        )
+        self.assertEqual(
+            text(with_of(merge).get("merge_missing_policy")),
+            "fail",
+            f"{name}: '{SBOM_MERGE}' passes a partial reactor",
+        )
+        self.assertEqual(
+            uses_of(merge),
+            uses_of(step_of(build, SBOM_STEP)),
+            f"{name}: '{SBOM_MERGE}' pins another sbom-action",
+        )
+        self.assertLess(
+            step_index(build, SBOM_MERGE),
+            step_index(build, SBOM_UPLOAD),
+            f"{name}: '{SBOM_MERGE}' runs after the upload",
+        )
+        upload = text(step_of(build, SBOM_UPLOAD).get("if"))
+        for outcome in ("steps.sbom.outcome", "steps.sbom-merge.outcome"):
+            self.assertIn(
+                f"{outcome} == 'success'",
+                upload,
+                f"{name}: '{SBOM_UPLOAD}' ignores {outcome}",
+            )
+
+    def check_merge_needs_the_build(self, verify: Workflow) -> None:
+        """Fail unless the verify lane merges only after a good build."""
+        step = step_of(job_of(verify, "build"), SBOM_MERGE)
+        self.assertIn(
+            "steps.build.outcome == 'success'",
+            text(step.get("if")),
+            f"{MAVEN}: '{SBOM_MERGE}' runs after a failed build",
+        )
+
+    def check_merge_budget(self, merge: Workflow) -> None:
+        """Fail unless the merge lane's merge takes the SBOM budget."""
+        step = step_of(job_of(merge, "build"), SBOM_MERGE)
+        self.assertEqual(
+            text(step.get("timeout-minutes")),
+            "${{ fromJSON(steps.sbom-budget.outputs.minutes) }}",
+            f"{MERGE}: '{SBOM_MERGE}' does not take the SBOM budget",
+        )
+        self.assertIn(
+            "steps.sbom-budget.outputs.minutes != '0'",
+            text(step.get("if")),
+            f"{MERGE}: '{SBOM_MERGE}' runs when the budget is zero",
+        )
+        self.assertIs(
+            step.get("continue-on-error"),
+            True,
+            f"{MERGE}: '{SBOM_MERGE}' can stop the publish",
+        )
+
+    def check_merge_guard_resolves(self, merge: Workflow) -> None:
+        """Fail unless the merge guard's SBOM names follow 'generate'."""
+        env = env_of(step_of(job_of(merge, "build"), MERGE_ENV_GUARD))
+        self.assertEqual(
+            text(env.get("SBOM_RESOLVES")),
+            "${{ inputs.sbom_enabled && " + GENERATES + " }}",
+            f"{MERGE}: the environment guard's SBOM names do not follow"
+            " sbom_source",
+        )
+
+    def test_each_lane_picks_one_path(self) -> None:
+        """Both lanes gate generate and merge on their own source."""
+        for name in (MAVEN, MERGE):
+            with self.subTest(workflow=name):
+                self.check_paths(load_workflow(name), name)
+
+    def test_verify_merge_needs_the_build(self) -> None:
+        """The verify lane's merge waits for a successful build."""
+        self.check_merge_needs_the_build(load_workflow(MAVEN))
+
+    def test_merge_lane_budgets_the_merge(self) -> None:
+        """The merge lane's merge sits inside the SBOM budget."""
+        self.check_merge_budget(load_workflow(MERGE))
+
+    def test_merge_guard_follows_the_source(self) -> None:
+        """The merge lane refuses SBOM names only when it resolves."""
+        self.check_merge_guard_resolves(load_workflow(MERGE))
+
+    def test_a_generate_step_under_build_fails(self) -> None:
+        """A generate step left on under 'build' fails the check."""
+        for name in (MAVEN, MERGE):
+            with self.subTest(workflow=name):
+                workflow = load_workflow(name)
+                step_of(job_of(workflow, "build"), SBOM_STEP)["if"] = (
+                    "inputs.sbom_enabled"
+                )
+                self.assert_check_fails(self.check_paths, workflow, name)
+
+    def test_a_pom_guard_skipped_under_build_fails(self) -> None:
+        """A POM guard gated on 'generate' fails the check."""
+        for name in (MAVEN, MERGE):
+            with self.subTest(workflow=name):
+                workflow = load_workflow(name)
+                step_of(job_of(workflow, "build"), POM_GUARD)["if"] = (
+                    "inputs.sbom_enabled && " + GENERATES
+                )
+                self.assert_check_fails(self.check_paths, workflow, name)
+
+    def test_an_upload_of_generate_alone_fails(self) -> None:
+        """An upload that ignores the merge fails the check."""
+        workflow = load_workflow(MAVEN)
+        step_of(job_of(workflow, "build"), SBOM_UPLOAD)["if"] = (
+            "${{ !cancelled() && steps.sbom.outcome == 'success' }}"
+        )
+        self.assert_check_fails(self.check_paths, workflow, MAVEN)
+
+    def test_a_merge_after_a_failed_build_fails(self) -> None:
+        """A verify merge without the build gate fails the check."""
+        verify = load_workflow(MAVEN)
+        step_of(job_of(verify, "build"), SBOM_MERGE)["if"] = (
+            "${{ !cancelled() && " + MERGES + " }}"
+        )
+        self.assert_check_fails(self.check_merge_needs_the_build, verify)
+
+    def test_an_unbudgeted_merge_fails(self) -> None:
+        """A merge-lane merge on the input timeout fails the check."""
+        merge = load_workflow(MERGE)
+        step_of(job_of(merge, "build"), SBOM_MERGE)["timeout-minutes"] = (
+            "${{ inputs.sbom_timeout_minutes }}"
+        )
+        self.assert_check_fails(self.check_merge_budget, merge)
+
+    def test_a_guard_on_sbom_enabled_alone_fails(self) -> None:
+        """A merge guard refusing SBOM names under 'build' fails."""
+        merge = load_workflow(MERGE)
+        env_of(step_of(job_of(merge, "build"), MERGE_ENV_GUARD))[
+            "SBOM_RESOLVES"
+        ] = "${{ inputs.sbom_enabled }}"
+        self.assert_check_fails(self.check_merge_guard_resolves, merge)
 
 
 @needs_runner_tools
