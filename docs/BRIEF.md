@@ -116,12 +116,15 @@ their own beside any `grype_dependency_patterns` the caller passes.
    and `junit-test-report-action` renders them into the job summary.
 5. When `upload_build_artifacts` is set, a "Collect build artefacts"
    step stages the packaged output and uploads it.
-6. `sbom-action` generates the SBOM and uploads it as `sbom-files-maven`.
+6. `sbom-action` generates the SBOM and uploads it as `sbom-files-maven`;
+   under `sbom_source: build` it merges the module BOMs the build wrote
+   instead (see below).
 7. `cbom-action` generates the CBOM and uploads it as `cbom-files-maven`.
 
 Steps 3 onwards run whatever the build's outcome (`!cancelled()` or
 `always()`), so a failed build still reports its tests and produces its
-SBOM and CBOM. Each folded step keeps its own timeout input
+SBOM and CBOM; the `sbom_source: build` merge alone needs a successful
+build. Each folded step keeps its own timeout input
 (`tests_timeout_minutes`, `sbom_timeout_minutes`,
 `cbom_timeout_minutes`) as a step-level `timeout-minutes`, all within
 `build_timeout_minutes`, which bounds the whole job.
@@ -205,6 +208,25 @@ root — the JSON document is the Grype job's scan contract — and reports
 the component count to the job summary. The build job exposes
 `sbom_uploaded`, and `grype` runs only when it is `true`.
 
+The Maven lanes take `sbom_source`. Under `generate`, the default,
+`sbom-action` resolves the graph as below, and retries a reactor whose
+root sets `maven.deploy.skip` with `-Dcyclonedx.skipNotDeployed=false`.
+Under `build`, `sbom-action`'s `merge` mode replaces it, merging the
+`target/bom.json` each module's `cyclonedx-maven-plugin` `makeBom` wrote
+during the build into one document under a `reactor:` root; the build
+passes `-Dcyclonedx.skipNotDeployed=false`, so a module that skips
+deploy writes one too. It runs no Maven, JDK or network request, so the
+SBOM's environment-name checks and the global settings stay with
+`generate`. The merge reads its modules from the reactor POM the build
+ran and fails when a module that reactor requires wrote no BOM, so a
+partial reactor never passes as a complete SBOM. The POM guard runs
+under both, but under `build` passes any POM, since the merge reads the
+one the build ran. It writes `sbom-cyclonedx.json` alone, which the
+upload takes on its own, and the Grype job reads it unchanged; the
+lanes publish `grype-scan-action`'s `provenance-source` as
+`grype_provenance_source`, so a caller can see the scan read the
+merged graph. The README lists what the merge skips and fails on.
+
 Both lanes use `sbom-action`'s `cyclonedx` backend, because a Java
 build file is an input to dependency resolution rather than a product
 of it. Static analysis of `pom.xml` sees only the dependencies written
@@ -274,33 +296,38 @@ later in the same job inherits the same values without exporting them
 again. A name that either Maven step sets itself would still differ
 between the two, because a step's own `env:` wins over `GITHUB_ENV`:
 `sbom-action`'s generate step forces `MAVEN_ARGS` empty, and both steps
-set their own inputs as variables. When `sbom_enabled` is set, the build
-job fails before checkout on any of those names, on a name that is not
-an ASCII identifier, and on a value that is not a JSON object. The ASCII
-rule closes a bypass: the action upper-cases with full Unicode case
-mapping, which maps some non-ASCII letters onto ASCII ones
-(`maven_arg` followed by U+017F exports as `MAVEN_ARGS`), while the
-guard's `ascii_upcase` leaves them. The name lists were last checked
-against `sbom-action` v0.7.5 and `maven-build-action` v0.5.6 and move
-with their pins.
+set their own inputs as variables. When `sbom_enabled` is set under
+`sbom_source: generate`, the build job fails before checkout on any of
+those names, on a name that is not an ASCII identifier, and on a value
+that is not a JSON object. The ASCII rule closes a bypass: the action
+upper-cases with full Unicode case mapping, which maps some non-ASCII
+letters onto ASCII ones (`maven_arg` followed by U+017F exports as
+`MAVEN_ARGS`), while the guard's `ascii_upcase` leaves them. The name
+lists were last checked against `sbom-action` v0.9.0 and
+`maven-build-action` v0.5.6 and move with their pins.
 
 `sbom-action` resolves `path_prefix/pom.xml` and rejects `-f`/`--file`
 in `maven_args`, because an alternate POM would escape the directory it
 validated, so `mvn_pom_file` cannot reach it. When `mvn_pom_file` names
-any POM other than `pom.xml` and `sbom_enabled` is set, the build job
-fails before checkout rather than describe a different project from the
-one built under the same name; the caller sets `path_prefix` to the
-POM's directory instead, or `sbom_enabled: false`. A warning would still
-upload the wrong document for Grype to pass. The SBOM steps run on
-`!cancelled()`, so they require both guards to have succeeded by name
-rather than relying on the implicit `success()` gate. The Gradle lane
-fails closed the same way on the project-selection options in
-`build_arguments`, which forwards the property options (`-P`/`-D` and
-their long forms) and leaves out tasks and other flags.
-`maven-build-action` removes its own settings file when it finishes, so
-the secret is written again to a private file under `RUNNER_TEMP`, only
-when set, and removed on `always()`. One difference remains:
-`maven-build-action` expands workspace variables such as
+any POM other than `pom.xml` and `sbom_enabled` is set under `generate`,
+the build job fails before checkout rather than describe a different
+project from the one built under the same name; the caller sets
+`path_prefix` to the POM's directory instead, or `sbom_enabled: false`.
+Under `build` it passes any POM but one holding a line break. Once the
+checkout is there, a second step resolves the merge's reactor POM on
+disk, following symlinks and `..` as Maven does, and hands it on
+relative to the workspace, since the merge refuses an absolute path; a
+POM that is missing or resolves outside the workspace fails before the
+build. A warning would still upload the wrong document for Grype
+to pass. The SBOM steps run on `!cancelled()`, so they require both
+guards to have succeeded by name rather than relying on the implicit
+`success()` gate. The Gradle lane fails closed the same way on the
+project-selection options in `build_arguments`, which forwards the
+property options (`-P`/`-D` and their long forms) and leaves out tasks
+and other flags. `maven-build-action` removes its own settings file when
+it finishes, so the secret is written again to a private file under
+`RUNNER_TEMP`, only when set, and removed on `always()`. One difference
+remains: `maven-build-action` expands workspace variables such as
 `${GITHUB_WORKSPACE}` in `mvn_opts` and `mvn_params`, and the SBOM path
 passes them to Maven unexpanded.
 
@@ -398,7 +425,8 @@ and the publish job writes to it.
    the deploy step's names, `MAVEN_ARGS`, and the `SNAPSHOT_METADATA_*`
    variables `maven-snapshot-metadata-action` removes from the fetch
    are refused whether or not the SBOM runs. `sbom-action`'s own names
-   are refused when it does. `tests/test_wiring.py` fails when the POM
+   are refused when it resolves the graph, under `sbom_source:
+   generate`. `tests/test_wiring.py` fails when the POM
    guard drifts from the verify lane's, and tests the environment
    guard on its own, with and without the SBOM.
 2. Check out the branch head (D-2) that `validate` resolved, with
@@ -411,6 +439,8 @@ and the publish job writes to it.
    newest head, and the head may have moved past the merge that
    triggered the run.
 3. `build-metadata-action`, for the Java version, as in the verify lane.
+   Under `sbom_source: build` the verify lane's reactor POM resolver,
+   copied verbatim, then hands the merge the POM the deploy reads.
 4. Set up the JDK and Maven explicitly, with the versions the build
    resolves (`java_version`, `mvn_version`) and the same installers and
    pins `maven-build-action` uses. `fetch` runs Maven before
@@ -526,17 +556,19 @@ and the publish job writes to it.
     without carrying a whole reactor's output for the default 90. The
     publish job refuses it in any later attempt, so a failed publish is
     retried with "Re-run all jobs"; see the publish job.
-12. Generate the SBOM and upload it as `sbom-files-maven-merge`, both
-    with `continue-on-error`: the SBOM describes the SNAPSHOT and does
-    not gate its publish. `continue-on-error` cannot absorb the job's
-    own timeout, and the SBOM runs after the deploy, so a slow build and
-    a hung SBOM could still time out the job and skip the publish. As
-    the verify lane does for its CBOM, a budget step clamps the SBOM's
-    timeout to what remains of `build_timeout_minutes`, measured from
-    just after harden-runner, less five minutes for the steps after it,
-    and skips the SBOM with a warning when nothing remains. The names
-    carry the lane because a caller's run shares one artefact namespace
-    across every lane it calls, and the verify lane already uploads
+12. Generate the SBOM, or under `sbom_source: build` merge the module
+    BOMs the deploy's build wrote, and upload it as
+    `sbom-files-maven-merge`, all with `continue-on-error`: the SBOM
+    describes the SNAPSHOT and does not gate its publish.
+    `continue-on-error` cannot absorb the job's own timeout, and the
+    SBOM runs after the deploy, so a slow build and a hung SBOM could
+    still time out the job and skip the publish. As the verify lane does
+    for its CBOM, a budget step clamps the SBOM's timeout to what
+    remains of `build_timeout_minutes`, measured from just after
+    harden-runner, less five minutes for the steps after it, and skips
+    the SBOM with a warning when nothing remains. The names carry the
+    lane because a caller's run shares one artefact namespace across
+    every lane it calls, and the verify lane already uploads
     `sbom-files-maven`.
 
 `fetch` takes no credentials. OpenDaylight's `opendaylight.snapshot` and

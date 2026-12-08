@@ -70,7 +70,8 @@ through `build-metadata-action`, runs the build with
 3. generates a CBOM with `cbom-action` and uploads it.
 
 Each of these runs whatever the build's outcome, so a test failure still
-surfaces its report, SBOM and CBOM. The `grype` job then audits the SBOM
+surfaces its report, SBOM and CBOM; the Maven lane's `sbom_source:
+build`, below, is the exception. The `grype` job then audits the SBOM
 under the `grype_fail_on` gate. It stays a separate job because it
 judges rather than describes: it reads nothing but the document,
 fetches its own vulnerability database, and reports its verdict as a
@@ -93,6 +94,52 @@ versions in a `pom.xml`, and finds nothing in a Gradle project without a
 plugin supports (8.4, or 8.5 on Java 21) skips the SBOM and Grype with a
 warning rather than failing the run.
 
+The Maven lanes' `sbom_source` (default `generate`) picks where the SBOM
+comes from. `generate` resolves the graph again as above, through
+`makeAggregateBom`; when the reactor root sets `maven.deploy.skip`,
+`sbom-action` retries once with `-Dcyclonedx.skipNotDeployed=false`, and
+the SBOM lists every reactor module. `build` instead runs
+`sbom-action`'s `merge` mode over the `target/bom.json` each module
+wrote during the build, for a project whose modules bind
+`cyclonedx-maven-plugin`'s `makeBom`, as odlparent's do. The SBOM then
+describes what this build resolved, with no second resolution, and the
+step runs no Maven, JDK or network request. The merge keeps one root,
+`reactor:` followed by the name of the repository built (`repository`,
+or the caller's), each module once and every module's dependency graph,
+and Grype still tells direct from transitive. The build passes
+`-Dcyclonedx.skipNotDeployed=false` ahead of `mvn_params`, so a module
+that skips deploy, such as a shaded jar, still writes its BOM.
+
+The merge takes its modules from the reactor the build ran,
+`path_prefix/mvn_pom_file` (`pom.xml` by default), following its
+`<modules>` or Maven 4 `<subprojects>` as Maven does; `path_prefix`
+`.` lets that reactor name modules beside its own directory. Nothing
+outside the reactor counts, so a `maven-invoker-plugin` project under
+`src/it` yields no module, while a module the reactor lists there
+merges like any other. Every module the reactor builds must leave a
+BOM: the merge fails, naming each module that wrote none, rather than
+publish a partial SBOM as complete. Modules a `<profile>` lists and the
+reactor does not, and `pom`-packaged modules that neither declare nor
+inherit a dependency, are optional. A build narrowing the reactor with `-pl`
+leaves the modules it skipped without BOMs, so it fails under `build`.
+The merge warns on and skips a BOM the repository tracks or a symbolic
+link, since the build did not write it, and fails, naming the file, on
+a BOM it cannot read as a module's CycloneDX document or a POM it
+cannot parse. `sbom-action`'s README describes discovery in full. The
+job summary counts the modules it merged and the reactor modules that
+wrote no BOM. In the verify lane the merge needs a successful build,
+since a failed one may stop before some modules write theirs; in the
+merge lane a failed merge uploads no SBOM and the publish goes ahead.
+Under `build` the upload takes `sbom-cyclonedx.json` alone, and the
+environment guard's checks for the SBOM step do not apply, since the
+merge runs no Maven of its own. The POM guard below passes any POM
+under `build`, since the merge reads the one the build ran. After the
+checkout, a step resolves that POM on disk, following symlinks and `..`
+as Maven does, and hands it to the merge relative to the workspace; a
+POM that is missing or resolves outside the workspace fails it. An
+`sbom_source` other than these two fails the input check before the
+build.
+
 The per-step timeout inputs (`tests_timeout_minutes`,
 `sbom_timeout_minutes`, `cbom_timeout_minutes`) each bound their own
 step, and each falls within `build_timeout_minutes`, which bounds the
@@ -111,18 +158,17 @@ not named `pom.xml` requires `java_version`. The SBOM step resolves the
 graph the build resolves, so it receives `mvn_opts` alongside
 `mvn_profiles` and `mvn_params`, and inherits the build's `env_vars`
 export. It resolves `path_prefix/pom.xml`, so with `sbom_enabled` set
-the build job fails when `mvn_pom_file` names another POM rather than
-describe a different project; set `path_prefix` to that POM's directory
-instead. `env_vars` takes a JSON object of named
-variables in place of `toJSON(vars)`. The export upper-cases each name
-and skips one whose variable already holds a non-empty value; it
-overwrites a variable that is present but empty. With `sbom_enabled`
-set, the build job fails on a name that is not an ASCII identifier, and
-on one that either Maven step sets itself, such as `MAVEN_ARGS`. Both
-lanes take
-`checkout_submodules` (default `false`), which checks out submodules in
-every job that checks out the repository, including those a Gerrit
-change adds.
+under `sbom_source: generate` the build job fails when `mvn_pom_file`
+names another POM rather than describe a different project; set
+`path_prefix` to that POM's directory instead. `env_vars` takes a JSON
+object of named variables in place of `toJSON(vars)`. The export
+upper-cases each name and skips one whose variable already holds a
+non-empty value; it overwrites a variable that is present but empty.
+With `sbom_enabled` set under `generate`, the build job fails on a name
+that is not an ASCII identifier, and on one that either Maven step sets
+itself, such as `MAVEN_ARGS`. Both lanes take `checkout_submodules`
+(default `false`), which checks out submodules in every job that checks
+out the repository, including those a Gerrit change adds.
 
 The generic template's standalone `audit` job does not appear here: on
 the JVM, dependency-risk auditing is the SBOM/Grype chain plus the
@@ -277,7 +323,10 @@ finding could block the run before `grype_permit_fail` takes effect,
 and not a restatement of the dependency-change signal: the value
 reads `false` under `grype_fail_on: none` whatever the dependencies
 did, and `true` on an unchanged chain once a finding's remediation
-window has run out.
+window has run out. `grype_provenance_source` is the action's JSON
+object naming, for each SBOM scanned, the classifier that sorted its
+findings into direct and transitive: `sbom-graph` when it read the
+document's dependency graph, `file` or `none` when it fell back.
 
 ### CBOM (informational)
 
@@ -441,7 +490,8 @@ is not the feature release requested, then:
    and a manifest of every file's SHA-256, hidden files included. The
    job publishes the artefact's ID and the manifest's digest as outputs
    for this attempt's publish job alone;
-6. generates the SBOM, whose failure never stops the publish.
+6. generates the SBOM, or under `sbom_source: build` merges the module
+   BOMs the deploy's build wrote; a failure never stops the publish.
 
 The `publish` job unpacks the artefact with `build-artifact-action`
 (`unpack`) by that ID and digest, not by name: a name resolves to the
@@ -526,11 +576,12 @@ Inputs of the merge lane's own:
 The lane shares `repository`, `ref`, `checkout_submodules`,
 `path_prefix`, `java_version`, `mvn_version`, `mvn_profiles`,
 `mvn_params`, `mvn_opts`, `mvn_pom_file`, `env_vars`, `sbom_enabled`,
-`grype_enabled`, the harden-runner inputs and the build and SBOM
-timeouts with the verify lane, where the `Verify lane` section
-describes them. Here `ref` names a branch, as a name or a `refs/heads/`
-ref; left empty, the lane builds the triggering branch, and fails when
-the trigger is a tag or a pull request rather than a branch. The
+`sbom_source`, `grype_enabled`, the harden-runner inputs and the build
+and SBOM timeouts with the verify lane, where the `Verify lane`
+section describes them. Here `ref` names a branch, as a name or a
+`refs/heads/` ref; left empty, the lane builds the triggering branch,
+and fails when the trigger is a tag or a pull request rather than a
+branch. The
 metadata fetch reads the reactor with the deploy's profiles, options,
 parameters and global settings, and expands the workspace placeholders
 in the options and parameters (`${GITHUB_WORKSPACE}` and others) as
@@ -751,6 +802,13 @@ lane's own files, asserts the
 lane's policy over the resolved lane's SBOM and asserts `gate-active`
 is `false` for the unchanged case and `true` for the changed and
 auxiliary ones.
+`maven-sbom-build` runs the Maven lane under `sbom_source: build` on
+`tests/fixtures/maven-sbom-build`, a reactor whose root skips deploy
+and whose modules bind `makeBom`, one of them skipping deploy too, and
+`sbom-build-check` asserts the merged document lists all three modules
+once under the reactor root with the library they pull in and no edge
+to a component it does not list, and that the lane's
+`grype_provenance_source` reads `sbom-graph`.
 `gate-validate-check` runs the lanes' validation step itself, at the
 lanes' pin with the lanes' defaults and a `grype_gate_when` the action
 does not know, as the lanes' job runs it, and asserts the step fails:

@@ -1095,6 +1095,110 @@ jobs:
         shell: bash
         run: uv run --locked python -B -m unittest discover -s tests -v
 
+  # sbom_source: build end to end. The fixture's root skips deploy and
+  # writes no BOM; its modules bind makeBom, so the build leaves a
+  # target/bom.json in each and the lane merges those instead of
+  # resolving the graph again. sbom-build-check reads the result.
+  maven-sbom-build:
+    name: 'Maven Build/Test (sbom_source build)'
+    permissions:
+      contents: read
+      pull-requests: read  # repository-metadata-action queries PR data
+    uses: $/.github/workflows/maven-build-test.yaml
+    with:
+      path_prefix: 'tests/fixtures/maven-sbom-build'
+      artifact_suffix: '-sbom-build'
+      sbom_source: 'build'
+      mvn_params: '-DskipTests'
+      run_jacoco: false
+      cbom_enabled: false
+
+  # Proves the merged document is one graph Grype can read: both
+  # modules once and unscoped under the synthetic reactor root, the
+  # library they pull in, every edge between components the document
+  # lists, and grype-scan-action classifying from the graph rather
+  # than falling back to treating every finding as direct.
+  sbom-build-check:
+    name: 'SBOM Check (sbom_source build)'
+    needs: [maven-sbom-build]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: 'Load egress allow-list'
+        # yamllint disable-line rule:line-length
+        uses: lfreleng-actions/harden-runner-block-action@65ff87957e1cac2de3203a85dbb07c31810321cb  # v0.16.4
+        with:
+          # yamllint disable-line rule:line-length
+          config: 'lfreleng-actions//.github/harden-runner/lfreleng-actions/allow_list.txt@6e6cab073a93c0d58e4e8846d44e1cbddbac975b'  # v0.21.0
+          allow_list_summary: 'false'
+      - name: 'Harden runner'
+        # yamllint disable-line rule:line-length
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c  # v2.23.0
+        with:
+          egress-policy: 'block'
+          allowed-endpoints: >
+            ${{ env.CONNECTION_ALLOW_LIST }}
+
+      - name: 'Assert the lane passed and Grype read the graph'
+        shell: bash
+        env:
+          RESULT: ${{ needs.maven-sbom-build.result }}
+          # yamllint disable-line rule:line-length
+          PROVENANCE: ${{ needs.maven-sbom-build.outputs.grype_provenance_source }}
+        run: |
+          set -euo pipefail
+          echo "Lane result: ${RESULT}"
+          echo "Provenance: ${PROVENANCE}"
+          if [ "${RESULT}" != 'success' ]; then
+            echo "::error::maven-sbom-build ended '${RESULT}'"
+            exit 1
+          fi
+          if ! jq -e 'type == "object" and length > 0
+              and all(.[]; . == "sbom-graph")' \
+              <<< "${PROVENANCE:-null}" > /dev/null; then
+            echo "::error::Grype did not classify from the SBOM graph"
+            exit 1
+          fi
+
+      - name: 'Download SBOM artefact'
+        # yamllint disable-line rule:line-length
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: sbom-files-maven-sbom-build
+
+      - name: 'Assert the merged document'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sbom='sbom-cyclonedx.json'
+          status=0
+          check() {
+            if [ "$2" != "$3" ]; then
+              echo "::error::$1: got '$2', wanted '$3'"
+              status=1
+            else
+              echo "$1: $2"
+            fi
+          }
+          check root "$(jq -r '.metadata.component["bom-ref"]' "${sbom}")" \
+            "reactor:${GITHUB_REPOSITORY}"
+          check modules "$(jq -c '[.components[] | select(.scope == null)
+            | .name] | sort' "${sbom}")" \
+            '["sbom-build-api","sbom-build-app","sbom-build-shaded"]'
+          check library "$(jq -r '[.components[]
+            | select(.group == "org.slf4j" and .name == "slf4j-api")
+            | .version] | first // ""' "${sbom}")" '2.0.17'
+          check duplicates "$(jq '[.components[]["bom-ref"]]
+            | length - (unique | length)' "${sbom}")" 0
+          check dangling "$(jq '([.components[]["bom-ref"]]
+            + [.metadata.component["bom-ref"]]) as $known
+            | [.dependencies[] | .ref, .dependsOn[]]
+            | map(select(. as $ref | $known | index($ref) | not))
+            | length' "${sbom}")" 0
+          exit "${status}"
+
   # Proves each lane's SBOM comes from the resolved dependency graph.
   # Without this the self-test stays green whatever the SBOM contains:
   # the Maven fixture has no known vulnerabilities for Grype to find,
