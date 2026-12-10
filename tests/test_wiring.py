@@ -149,6 +149,7 @@ JDK_PLACEMENTS: tuple[Placement, ...] = (
     (GRADLE, "Build with Gradle", JDK_CHECK, RECORD),
 )
 
+# gha-workflow-linter: pin-policy-ok -- vendored script source commit
 EXPAND_PIN = "1de87fd734620335eeae65933795f226c0d8a24e"
 EXPAND_VENDORED = (
     ".github/scripts/vendor/maven-build-action/expand-workspace-vars.sh"
