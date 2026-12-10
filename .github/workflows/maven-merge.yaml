@@ -1436,22 +1436,41 @@ jobs:
                   if count == 0:
                       print("Maven dependency cache import found no eligible release artifacts.")
                       return 0
-                  for path in files(safe):
-                      relative = path.relative_to(safe)
-                      target = destination / relative
-                      target.parent.mkdir(parents=True, exist_ok=True)
-                      fd, temporary = tempfile.mkstemp(dir=target.parent)
-                      try:
+                  imported = []
+                  temporary = None
+                  try:
+                      paths = sorted(
+                          files(safe),
+                          key=lambda path: path.name == "_remote.repositories",
+                      )
+                      for path in paths:
+                          relative = path.relative_to(safe)
+                          target = destination / relative
+                          target.parent.mkdir(parents=True, exist_ok=True)
+                          fd, temporary = tempfile.mkstemp(dir=target.parent)
                           with os.fdopen(fd, "wb") as stream:
                               stream.write(path.read_bytes())
                           os.replace(temporary, target)
-                      except OSError:
+                          temporary = None
+                          imported.append(target)
+                  except OSError:
+                      rollback_failed = False
+                      if temporary is not None:
                           try:
                               os.unlink(temporary)
                           except OSError:
-                              pass
-                          print("Maven dependency cache import stopped after an IO error.")
-                          return 0
+                              rollback_failed = True
+                      for path in reversed(imported):
+                          try:
+                              path.unlink()
+                          except OSError:
+                              rollback_failed = True
+                      if rollback_failed:
+                          print(
+                              "::warning::Maven cache import rollback was incomplete."
+                          )
+                      print("Maven dependency cache import stopped after an IO error.")
+                      return 0
               print(f"Imported {count} filtered Maven cache file(s).")
               return 0
 

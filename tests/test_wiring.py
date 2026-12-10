@@ -4888,6 +4888,30 @@ class MavenDependencyCache(ContractCase):
             )
             self.assertTrue(imported.passed, imported.log)
             self.assertFalse((root / "normal-repository").exists())
+            filtered_stage = root / "filtered-cache"
+            version = filtered_stage / "org/example/lib/1.0.0"
+            version.mkdir(parents=True)
+            (version / "_remote.repositories").write_text(
+                "lib-1.0.0.jar>central=\n", encoding="utf-8"
+            )
+            (version / "lib-1.0.0.jar").write_bytes(b"complete artifact")
+            blocked_repo = root / "blocked-repository"
+            artifact_target = (
+                blocked_repo / "org/example/lib/1.0.0/lib-1.0.0.jar"
+            )
+            artifact_target.mkdir(parents=True)
+            interrupted_import = run_script(
+                scripts["Import Maven dependency cache"],
+                {
+                    "CACHE_MODE": "import",
+                    "CACHE_STAGE": str(filtered_stage),
+                    "MAVEN_REPO_LOCAL": str(blocked_repo),
+                },
+            )
+            self.assertTrue(interrupted_import.passed, interrupted_import.log)
+            self.assertEqual(
+                list(artifact_target.parent.iterdir()), [artifact_target]
+            )
 
     def test_public_fixture_matrices_are_the_only_cache_opt_ins(self) -> None:
         """Public Maven matrices use bounded concurrency and unique keys."""
