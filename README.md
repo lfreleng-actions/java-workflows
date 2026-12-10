@@ -170,6 +170,24 @@ itself, such as `MAVEN_ARGS`. Both lanes take `checkout_submodules`
 (default `false`), which checks out submodules in every job that checks
 out the repository, including those a Gerrit change adds.
 
+Both Maven lanes also accept `mvn_cache_namespace`, empty by default.
+Set a namespace after confirming every artifact in the complete
+dependency and plugin graph is public; any private dependency or
+plugin prohibits opt-in. Eligible fork pull requests can read
+base-branch caches, so the namespace is an invalidation boundary, not
+access control or proof of artifact provenance. The cache supports
+the default `/tmp/r` repository and
+skips custom Maven arguments, environment/settings, startup files and
+other overrides without changing the build. The workflow filters
+restores in a staging directory before import; it retains tracked
+public-release JARs, POMs and their checksums, not snapshots, metadata,
+settings or deployment output. Keys partition the namespace,
+repository/project, runner, Maven/Java versions and reactor POM
+fingerprint; changing the namespace invalidates the cache. Misses and
+new artifacts still need Maven Central, so caching reduces exposure to
+transient download failures, but outages remain possible. Downloads
+made later by the SBOM job are not covered.
+
 The generic template's standalone `audit` job does not appear here: on
 the JVM, dependency-risk auditing is the SBOM/Grype chain plus the
 separate Sonatype CLM lane, and the build tool (`surefire`/`failsafe` or
@@ -589,6 +607,16 @@ in the options and parameters (`${GITHUB_WORKSPACE}` and others) as
 reactor-shaping options `maven-snapshot-metadata-action` accepts, and
 `env_vars` takes effect before the fetch.
 
+The merge lane shares the verify lane's explicit public
+`mvn_cache_namespace` opt-in and conservative `/tmp/r` eligibility
+checks. It restores before the SNAPSHOT metadata fetch, and exports
+filtered release artifacts after packing the separate `m2repo`;
+neither cache phase touches that deployment output. Cache keys and
+fallback keys share the namespace, repository/project,
+runner and toolchain, with a reactor-POM fingerprint on exact keys.
+This is best-effort reuse, not a way to build offline: cold caches,
+new artifacts and later downloads by the SBOM job still use the network.
+
 <!-- markdownlint-disable MD013 -->
 
 | Secret                     | Description                                                             |
@@ -870,6 +898,9 @@ of reusable workflow calls returns one call's outputs alone, so
 `compatibility-check` reads every call's artefacts instead, through
 `.github/scripts/compatibility-check.sh` for the Maven lanes and
 `.github/scripts/gradle-compatibility-check.sh` for the Gradle lane.
+Both Maven matrices opt into distinct public-fixture cache namespaces
+and cap each matrix at four concurrent calls. Together, they allow at
+most eight calls per run. Other Maven builds do not share this cap.
 They fail on a missing call, on a call whose recorded `mvn --version`
 or `gradle --version` names another release or Java version than the
 one asked for, on an SBOM without the fixture's resolved

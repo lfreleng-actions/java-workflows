@@ -3970,8 +3970,10 @@ class MavenDependencyCache(ContractCase):
         """Create a public PR event, checkout, staging and empty local repo."""
         workspace = root / "checkout"
         runner_temp = root / "runner-temp"
+        runner_home = root / "runner-home"
         workspace.mkdir()
         runner_temp.mkdir()
+        runner_home.mkdir()
         (workspace / "pom.xml").write_text(
             "<project><modelVersion>4.0.0</modelVersion></project>",
             encoding="utf-8",
@@ -4007,6 +4009,9 @@ class MavenDependencyCache(ContractCase):
             "RUNNER_OS": "Linux",
             "RUNNER_ARCH": "X64",
             "RUNNER_TEMP": str(runner_temp),
+            "HOME": str(runner_home),
+            "MAVENRC_SYSTEM_PATH": str(root / "system-mavenrc"),
+            "MAVENRC_USR_LOCAL_PATH": str(root / "usr-local-mavenrc"),
         }
 
     def run_prepare(self, env: dict[str, str], cwd: Path) -> Verdict:
@@ -4283,6 +4288,67 @@ class MavenDependencyCache(ContractCase):
             )
             self.assertEqual(self.last_output(outside, "eligible"), "false")
 
+    def test_user_and_system_mavenrc_files_disable_cache(self) -> None:
+        """Maven startup files are detected without being sourced."""
+        script = self.scripts(MAVEN)["Prepare Maven dependency cache"]
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            workspace, env = self.fixture(root)
+            for path in (
+                Path(env["HOME"]) / ".mavenrc",
+                Path(env["MAVENRC_SYSTEM_PATH"]),
+                Path(env["MAVENRC_USR_LOCAL_PATH"]),
+            ):
+                with self.subTest(path=path):
+                    path.write_text(
+                        "export MAVEN_OPTS=custom\n", encoding="utf-8"
+                    )
+                    skipped = run_script(script, env, cwd=workspace)
+                    self.assertTrue(skipped.passed, skipped.log)
+                    self.assertEqual(
+                        self.last_output(skipped, "eligible"), "false"
+                    )
+                    path.unlink()
+
+    def test_selected_and_reactor_symlinked_poms_disable_cache(self) -> None:
+        """A symlinked POM cannot redirect startup or module resolution."""
+        script = self.scripts(MAVEN)["Prepare Maven dependency cache"]
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            workspace, env = self.fixture(root)
+            nested = workspace / "entry"
+            nested.mkdir()
+            target = workspace / "shared-pom.xml"
+            target.write_text(
+                "<project><modelVersion>4.0.0</modelVersion></project>",
+                encoding="utf-8",
+            )
+            selected = nested / "pom.xml"
+            selected.symlink_to(target)
+            rejected = run_script(
+                script,
+                {**env, "PATH_PREFIX": "entry"},
+                cwd=workspace,
+            )
+            self.assertTrue(rejected.passed, rejected.log)
+            self.assertEqual(self.last_output(rejected, "eligible"), "false")
+
+            selected.unlink()
+            (workspace / "pom.xml").write_text(
+                "<project><modules><module>child</module></modules></project>",
+                encoding="utf-8",
+            )
+            child = workspace / "child"
+            child.mkdir()
+            reactor_target = workspace / "reactor-pom.xml"
+            reactor_target.write_text("<project/>", encoding="utf-8")
+            (child / "pom.xml").symlink_to(reactor_target)
+            rejected_reactor = run_script(script, env, cwd=workspace)
+            self.assertTrue(rejected_reactor.passed, rejected_reactor.log)
+            self.assertEqual(
+                self.last_output(rejected_reactor, "eligible"), "false"
+            )
+
     def test_keys_partition_configuration_and_include_reactor_poms(
         self,
     ) -> None:
@@ -4350,7 +4416,6 @@ class MavenDependencyCache(ContractCase):
             rejected = run_script(script, env, cwd=workspace)
             self.assertEqual(self.last_output(rejected, "eligible"), "false")
 
-    @unittest.expectedFailure
     def test_keys_include_auto_discovered_children_of_sibling_aggregators(
         self,
     ) -> None:
@@ -4390,7 +4455,6 @@ class MavenDependencyCache(ContractCase):
                 self.last_output(changed_child, "key"),
             )
 
-    @unittest.expectedFailure
     def test_symlinked_children_of_sibling_aggregators_disable_cache(
         self,
     ) -> None:
@@ -4418,7 +4482,6 @@ class MavenDependencyCache(ContractCase):
             self.assertTrue(rejected.passed, rejected.log)
             self.assertEqual(self.last_output(rejected, "eligible"), "false")
 
-    @unittest.expectedFailure
     def test_keys_include_local_parent_poms_and_respect_relative_path(
         self,
     ) -> None:
@@ -4473,6 +4536,52 @@ class MavenDependencyCache(ContractCase):
                         self.last_output(first, "key"),
                         self.last_output(changed_parent, "key"),
                     )
+
+    def test_keys_include_maven4_automatically_discovered_subprojects(
+        self,
+    ) -> None:
+        """An unlisted Maven 4 child POM participates in the fingerprint."""
+        script = self.scripts(MAVEN)["Prepare Maven dependency cache"]
+        with tempfile.TemporaryDirectory() as scratch:
+            workspace, env = self.fixture(Path(scratch))
+            (workspace / "pom.xml").write_text(
+                "<project><modelVersion>4.1.0</modelVersion></project>",
+                encoding="utf-8",
+            )
+            child = workspace / "child"
+            child.mkdir()
+            child_pom = child / "pom.xml"
+            child_pom.write_text(
+                "<project><modelVersion>4.1.0</modelVersion>"
+                "<artifactId>before</artifactId></project>",
+                encoding="utf-8",
+            )
+            first = run_script(script, env, cwd=workspace)
+            self.assertEqual(self.last_output(first, "eligible"), "true")
+            child_pom.write_text(
+                "<project><modelVersion>4.1.0</modelVersion>"
+                "<artifactId>after</artifactId></project>",
+                encoding="utf-8",
+            )
+            changed_child = run_script(script, env, cwd=workspace)
+            self.assertNotEqual(
+                self.last_output(first, "key"),
+                self.last_output(changed_child, "key"),
+            )
+
+    def test_symlinked_automatic_subprojects_disable_cache(self) -> None:
+        """Automatic discovery never fingerprints symlinked child POMs."""
+        script = self.scripts(MAVEN)["Prepare Maven dependency cache"]
+        with tempfile.TemporaryDirectory() as scratch:
+            workspace, env = self.fixture(Path(scratch))
+            child = workspace / "child"
+            child.mkdir()
+            target = workspace / "child-pom.xml"
+            target.write_text("<project/>", encoding="utf-8")
+            (child / "pom.xml").symlink_to(target)
+            rejected = run_script(script, env, cwd=workspace)
+            self.assertTrue(rejected.passed, rejected.log)
+            self.assertEqual(self.last_output(rejected, "eligible"), "false")
 
     def test_push_requires_trigger_repo_and_checked_out_commit(self) -> None:
         """Push caching requires the triggering repository and exact commit."""
