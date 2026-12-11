@@ -331,6 +331,24 @@ remains: `maven-build-action` expands workspace variables such as
 `${GITHUB_WORKSPACE}` in `mvn_opts` and `mvn_params`, and the SBOM path
 passes them to Maven unexpanded.
 
+Both Maven workflows accept an empty-by-default `mvn_cache_namespace`
+input. A caller must confirm every artifact in the complete resolved
+dependency and plugin graph is public; any private dependency or
+plugin prohibits opt-in. Fork pull requests may read base-branch
+caches, so a namespace partitions and invalidates entries but does not
+authorize access or prove artifact provenance. Caching is limited to
+the action's default `/tmp/r` repository. Non-empty Maven
+arguments, environment/settings, inherited startup overrides, custom `.mvn` files, unsupported events and
+unfingerprintable reactors safely fall back to the unchanged online
+build. A dedicated runner-temp staging tree is filtered before import
+and freshly filtered before save: only remotely tracked release JARs,
+POMs and their checksums survive, excluding SNAPSHOTs, local installs,
+metadata, failed-download markers and other files. Cache keys include
+the namespace, checkout/project, runner, Maven and Java versions, and
+the reactor POM fingerprint; fallback keys omit only that fingerprint.
+Cold caches and new dependencies still need Maven Central, and
+SBOM-only downloads after save are outside this first implementation.
+
 The CBOM steps scan the same built tree, so `cbom-action` resolves
 symbols against compiled classes rather than bare source. They cannot
 fail the run: `fail_on_error` is pinned `false` and both steps set
@@ -488,6 +506,12 @@ and the publish job writes to it.
    environment variables that `fetch` never sees, so a profile keyed on
    one of them would change the deploy's reactor alone
    (lfreleng-actions/maven-build-action#169).
+   The dependency cache restores before `fetch`, so the metadata
+   resolution can reuse eligible public release downloads. After the
+   deploy and the `m2repo` pack, a fresh filtered export saves those
+   downloads separately; cache code never reads or writes `m2repo`.
+   Any custom arguments, settings, environment or Maven startup
+   configuration skips caching without changing the fetch or deploy.
 8. `maven-build-action` v0.5.3 with `mvn-phases: deploy`,
    deploying to its fixed `m2repo` and leaving the seeded metadata in
    place. It leaves out `clean`, which a `maven-clean-plugin` fileset
@@ -1279,6 +1303,13 @@ with write access to the default-branch scope while it builds
 third-party code; that code could then poison caches later runs restore
 (CWE-349). Pull request runs write only to their own cache scope. This
 matches `python-workflows`.
+
+The two Maven compatibility matrices explicitly opt into separate
+public-fixture namespaces and each sets `max-parallel: 4`; together
+they permit at most eight calls per run, not eight Maven builds
+globally. Because the self-test runs only on pull requests, its writes
+are scoped to that PR and help later runs of the same PR, not unrelated
+new pull requests. There is no default-branch cache-warming job.
 
 The Maven lane builds `lfreleng-actions/test-maven-project` and the
 Gradle lane `lfreleng-actions/test-gradle-project`, both under `block`

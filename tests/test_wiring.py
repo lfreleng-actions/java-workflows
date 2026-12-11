@@ -42,6 +42,7 @@ tests hand it a mutated copy and expect the assertion to fire.
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
 import os
@@ -3946,6 +3947,1014 @@ class ScriptInvocation(ContractCase):
         self.assert_check_fails(
             self.check_call, "bash '.github/scripts/merge-check.sh m2repo 0"
         )
+
+
+class MavenDependencyCache(ContractCase):
+    """Public Maven cache eligibility, filtering and workflow placement."""
+
+    @classmethod
+    def scripts(cls, path: str) -> dict[str, str]:
+        """Return the cache scripts extracted from one lane's build job."""
+        build = job_of(load_workflow(path), "build")
+        return {
+            name: text(step_of(build, name).get("run"))
+            for name in (
+                "Prepare Maven dependency cache",
+                "Import Maven dependency cache",
+                "Export Maven dependency cache",
+            )
+        }
+
+    @staticmethod
+    def fixture(root: Path) -> tuple[Path, dict[str, str]]:
+        """Create a public PR event, checkout, staging and empty local repo."""
+        workspace = root / "checkout"
+        runner_temp = root / "runner-temp"
+        runner_home = root / "runner-home"
+        workspace.mkdir()
+        runner_temp.mkdir()
+        runner_home.mkdir()
+        (workspace / "pom.xml").write_text(
+            "<project><modelVersion>4.0.0</modelVersion></project>",
+            encoding="utf-8",
+        )
+        event_path = root / "event.json"
+        event_path.write_text(
+            json.dumps({"repository": {"full_name": "org/workflows"}}),
+            encoding="utf-8",
+        )
+        return workspace, {
+            "CACHE_MODE": "prepare",
+            "CACHE_NAMESPACE": "public-fixture-v1",
+            "CACHE_STAGE": str(runner_temp / "maven-dependency-cache"),
+            "MAVEN_REPO_LOCAL": str(root / "maven-repository"),
+            "WORKSPACE": str(workspace),
+            "CHECKOUT_REPOSITORY": "org/fixture",
+            "TRIGGER_REPOSITORY": "org/workflows",
+            "EVENT_NAME": "pull_request",
+            "EVENT_PATH": str(event_path),
+            "GITHUB_SHA": "a" * 40,
+            "GITHUB_REF": "refs/pull/12/merge",
+            "PATH_PREFIX": ".",
+            "MVN_POM_FILE": "",
+            "MVN_OPTS": "",
+            "MVN_PARAMS": "",
+            "MVN_PROFILES": "",
+            "MVN_PHASES": "clean install",
+            "ENV_VARS": "{}",
+            "GLOBAL_SETTINGS_SET": "false",
+            "GERRIT_REFSPEC": "",
+            "MAVEN_VERSION": "3.9.11",
+            "JAVA_VERSION": "17",
+            "RUNNER_OS": "Linux",
+            "RUNNER_ARCH": "X64",
+            "RUNNER_TEMP": str(runner_temp),
+            "HOME": str(runner_home),
+            "MAVENRC_SYSTEM_PATH": str(root / "system-mavenrc"),
+            "MAVENRC_USR_LOCAL_PATH": str(root / "usr-local-mavenrc"),
+        }
+
+    def run_prepare(self, env: dict[str, str], cwd: Path) -> Verdict:
+        """Run the actual extracted eligibility and key script."""
+        return run_script(
+            self.scripts(MAVEN)["Prepare Maven dependency cache"],
+            env,
+            cwd=cwd,
+        )
+
+    @staticmethod
+    def last_output(verdict: Verdict, name: str) -> str:
+        """Return the last value written for a repeated GitHub output."""
+        return verdict.value(name).splitlines()[-1]
+
+    def test_shared_inline_cache_scripts_are_identical(self) -> None:
+        """Both lanes use the same guard, import and export implementation."""
+        self.assertEqual(self.scripts(MAVEN), self.scripts(MERGE))
+
+    def test_restore_and_save_wiring_is_guarded_and_ordered(self) -> None:
+        """Restore and save are bounded, non-fatal and correctly placed."""
+        names = (
+            "Prepare Maven dependency cache",
+            "Restore Maven dependency cache",
+            "Import Maven dependency cache",
+            "Export Maven dependency cache",
+            "Save Maven dependency cache",
+        )
+        for path, before_build, after_build in (
+            (MAVEN, "Build with Maven", "Require the requested JDK"),
+            (MERGE, "Fetch published SNAPSHOT metadata", "Pack the m2repo"),
+        ):
+            build = job_of(load_workflow(path), "build")
+            indexes = {name: step_index(build, name) for name in names}
+            self.assertLess(indexes[names[0]], indexes[names[1]])
+            self.assertLess(indexes[names[1]], indexes[names[2]])
+            self.assertLess(indexes[names[2]], step_index(build, before_build))
+            self.assertLess(step_index(build, after_build), indexes[names[3]])
+            self.assertLess(indexes[names[3]], indexes[names[4]])
+            restore = step_of(build, names[1])
+            save = step_of(build, names[4])
+            self.assertTrue(restore.get("continue-on-error"))
+            self.assertTrue(save.get("continue-on-error"))
+            self.assertTrue(step_of(build, names[0]).get("continue-on-error"))
+            self.assertTrue(step_of(build, names[2]).get("continue-on-error"))
+            self.assertTrue(step_of(build, names[3]).get("continue-on-error"))
+            self.assertIn("eligible == 'true'", text(restore.get("if")))
+            self.assertIn(
+                "restore.outcome == 'success'",
+                text(step_of(build, names[2]).get("if")),
+            )
+            self.assertIn("exported == 'true'", text(save.get("if")))
+            self.assertIn("cache-hit != 'true'", text(save.get("if")))
+            self.assertIn(
+                "restore.outcome == 'success'",
+                text(step_of(build, names[3]).get("if")),
+            )
+            self.assertIn("export.outcome == 'success'", text(save.get("if")))
+            self.assertIn("success()", text(save.get("if")))
+            export = step_of(build, names[3])
+            self.assertEqual(export.get("timeout-minutes"), 2)
+            self.assertEqual(restore.get("timeout-minutes"), 3)
+            self.assertEqual(save.get("timeout-minutes"), 3)
+            self.assertIn("remaining < 5", text(export.get("run")))
+            self.assertIn("JOB_LIMIT", text(export.get("run")))
+            self.assertEqual(
+                with_of(restore).get("restore-keys"),
+                "${{ steps.maven-cache-prepare.outputs.restore_prefix }}",
+            )
+            self.assertEqual(
+                uses_of(restore).split("@", 1)[0], "actions/cache/restore"
+            )
+            self.assertEqual(
+                uses_of(save).split("@", 1)[0], "actions/cache/save"
+            )
+            self.assertEqual(
+                uses_of(restore).split("@", 1)[1],
+                uses_of(save).split("@", 1)[1],
+            )
+            self.assertRegex(
+                read_text(path),
+                r"actions/cache/restore@[0-9a-f]{40}\s+# v[0-9.]+",
+            )
+            self.assertRegex(
+                read_text(path),
+                r"actions/cache/save@[0-9a-f]{40}\s+# v[0-9.]+",
+            )
+            self.assertEqual(
+                with_of(restore).get("path"),
+                "${{ runner.temp }}/maven-dependency-cache",
+            )
+            self.assertEqual(
+                with_of(save).get("path"),
+                "${{ runner.temp }}/maven-dependency-cache",
+            )
+            maven_step = (
+                "Build with Maven"
+                if path == MAVEN
+                else "Build and deploy to the m2repo"
+            )
+            self.assertNotRegex(
+                text(with_of(step_of(build, maven_step))),
+                r"(?<!\w)-o(?:\s|$)",
+            )
+            self.assertIsNone(step_of(build, maven_step).get("if"))
+
+    def test_empty_namespace_disables_and_valid_namespace_builds_key(
+        self,
+    ) -> None:
+        """Empty opt-in disables caching; a valid PR fixture gets a key."""
+        script = self.scripts(MAVEN)["Prepare Maven dependency cache"]
+        with tempfile.TemporaryDirectory() as scratch:
+            workspace, env = self.fixture(Path(scratch))
+            empty = run_script(
+                script, {**env, "CACHE_NAMESPACE": ""}, cwd=workspace
+            )
+            self.assertTrue(empty.passed, empty.log)
+            self.assertEqual(self.last_output(empty, "eligible"), "false")
+            eligible = run_script(script, env, cwd=workspace)
+            self.assertTrue(eligible.passed, eligible.log)
+            self.assertEqual(self.last_output(eligible, "eligible"), "true")
+            key = self.last_output(eligible, "key")
+            prefix = self.last_output(eligible, "restore_prefix")
+            self.assertTrue(key)
+            self.assertTrue(prefix)
+            self.assertTrue(key.startswith(prefix))
+            self.assertNotIn(env["CACHE_NAMESPACE"], eligible.log)
+
+    def test_unsupported_inputs_events_and_inherited_overrides_skip(
+        self,
+    ) -> None:
+        """Unsupported configuration disables cache without changing build."""
+        script = self.scripts(MAVEN)["Prepare Maven dependency cache"]
+        cases = (
+            {"CACHE_NAMESPACE": "bad namespace"},
+            {"MVN_OPTS": "-Dmaven.repo.local=/var/other"},
+            {"MVN_PARAMS": "-Dcustom=true"},
+            {"MVN_PROFILES": "private"},
+            {"MVN_PHASES": "verify"},
+            {"ENV_VARS": '{"MAVEN_OPTS":"-Dprivate=true"}'},
+            {"ENV_VARS": "not-json"},
+            {"GLOBAL_SETTINGS_SET": "true"},
+            {"EVENT_NAME": "pull_request_target"},
+            {"EVENT_NAME": "workflow_dispatch"},
+            {"EVENT_NAME": "push", "GITHUB_REF": "refs/tags/v1"},
+            {"GERRIT_REFSPEC": "refs/changes/1"},
+            {"MAVEN_OPTS": "-Dcustom=true"},
+            {"MAVEN_ARGS": "-Dcustom=true"},
+            {"JAVA_TOOL_OPTIONS": "-Dcustom=true"},
+            {"_JAVA_OPTIONS": "-Dcustom=true"},
+            {"JDK_JAVA_OPTIONS": "-Dcustom=true"},
+            {"MAVEN_PROJECTBASEDIR": "custom"},
+            {"MAVEN_USER_HOME": "custom"},
+        )
+        for overrides in cases:
+            with (
+                self.subTest(overrides=overrides),
+                tempfile.TemporaryDirectory() as scratch,
+            ):
+                workspace, env = self.fixture(Path(scratch))
+                verdict = run_script(
+                    script, {**env, **overrides}, cwd=workspace
+                )
+                self.assertTrue(verdict.passed, verdict.log)
+                self.assertEqual(
+                    self.last_output(verdict, "eligible"), "false"
+                )
+
+    def test_local_repository_and_staging_paths_must_be_safe(self) -> None:
+        """Populated, redirected and symlinked paths skip without an error."""
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            workspace, env = self.fixture(root)
+            repository = Path(env["MAVEN_REPO_LOCAL"])
+            repository.mkdir()
+            self.assertEqual(
+                self.last_output(self.run_prepare(env, workspace), "eligible"),
+                "true",
+            )
+            (repository / "existing").write_text("data", encoding="utf-8")
+            populated = self.run_prepare(env, workspace)
+            self.assertEqual(self.last_output(populated, "eligible"), "false")
+            for entry in repository.iterdir():
+                entry.unlink()
+            repository.rmdir()
+            target = root / "repository-target"
+            target.mkdir()
+            repository.symlink_to(target, target_is_directory=True)
+            linked = self.run_prepare(env, workspace)
+            self.assertEqual(self.last_output(linked, "eligible"), "false")
+            repository.unlink()
+            Path(env["CACHE_STAGE"]).symlink_to(
+                target, target_is_directory=True
+            )
+            staged_link = self.run_prepare(env, workspace)
+            self.assertEqual(
+                self.last_output(staged_link, "eligible"), "false"
+            )
+            Path(env["CACHE_STAGE"]).unlink()
+            repository.write_text("not a directory", encoding="utf-8")
+            non_directory = self.run_prepare(env, workspace)
+            self.assertEqual(
+                self.last_output(non_directory, "eligible"), "false"
+            )
+
+    def test_newline_paths_and_global_settings_never_leak_values(self) -> None:
+        """Unsafe paths and settings safely disable cache without leaks."""
+        script = self.scripts(MAVEN)["Prepare Maven dependency cache"]
+        with tempfile.TemporaryDirectory() as scratch:
+            workspace, env = self.fixture(Path(scratch))
+            newline = run_script(
+                script,
+                {**env, "MVN_POM_FILE": "bad\n::warning::injected"},
+                cwd=workspace,
+            )
+            self.assertEqual(self.last_output(newline, "eligible"), "false")
+            self.assertNotIn("::warning::injected", newline.log)
+            value_to_hide = "do-not-log-this-settings-content"
+            with_settings = run_script(
+                script,
+                {
+                    **env,
+                    "GLOBAL_SETTINGS_SET": "true",
+                    "GLOBAL_SETTINGS_CONTENT": value_to_hide,
+                },
+                cwd=workspace,
+            )
+            self.assertEqual(
+                self.last_output(with_settings, "eligible"), "false"
+            )
+            self.assertNotIn(value_to_hide, with_settings.log)
+        for path in (MAVEN, MERGE):
+            step = step_of(
+                job_of(load_workflow(path), "build"),
+                "Prepare Maven dependency cache",
+            )
+            self.assertEqual(
+                env_of(step).get("GLOBAL_SETTINGS_SET"),
+                "${{ secrets.maven_global_settings != '' }}",
+            )
+            self.assertNotIn("GLOBAL_SETTINGS_CONTENT", str(env_of(step)))
+
+    def test_custom_ancestor_and_alternate_pom_are_checked(self) -> None:
+        """Nested POMs work unless their ancestors carry startup config."""
+        script = self.scripts(MAVEN)["Prepare Maven dependency cache"]
+        with tempfile.TemporaryDirectory() as scratch:
+            workspace, env = self.fixture(Path(scratch))
+            nested = workspace / "nested"
+            nested.mkdir()
+            (nested / "build-pom.xml").write_text(
+                "<project><modelVersion>4.0.0</modelVersion></project>",
+                encoding="utf-8",
+            )
+            selected = {
+                **env,
+                "PATH_PREFIX": "nested",
+                "MVN_POM_FILE": "build-pom.xml",
+            }
+            valid = run_script(script, selected, cwd=workspace)
+            self.assertEqual(self.last_output(valid, "eligible"), "true")
+            startup = workspace / ".mvn"
+            startup.mkdir()
+            (startup / "jvm.config").write_text("-Xmx1g\n", encoding="utf-8")
+            skipped = run_script(script, selected, cwd=workspace)
+            self.assertEqual(self.last_output(skipped, "eligible"), "false")
+            (workspace / "outside").mkdir()
+            (workspace / "escape").symlink_to(
+                workspace / "outside", target_is_directory=True
+            )
+            outside = run_script(
+                script,
+                {**env, "PATH_PREFIX": "escape", "MVN_POM_FILE": ""},
+                cwd=workspace,
+            )
+            self.assertEqual(self.last_output(outside, "eligible"), "false")
+
+    def test_user_and_system_mavenrc_files_disable_cache(self) -> None:
+        """Maven startup files are detected without being sourced."""
+        script = self.scripts(MAVEN)["Prepare Maven dependency cache"]
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            workspace, env = self.fixture(root)
+            for path in (
+                Path(env["HOME"]) / ".mavenrc",
+                Path(env["MAVENRC_SYSTEM_PATH"]),
+                Path(env["MAVENRC_USR_LOCAL_PATH"]),
+            ):
+                with self.subTest(path=path):
+                    path.write_text(
+                        "export MAVEN_OPTS=custom\n", encoding="utf-8"
+                    )
+                    skipped = run_script(script, env, cwd=workspace)
+                    self.assertTrue(skipped.passed, skipped.log)
+                    self.assertEqual(
+                        self.last_output(skipped, "eligible"), "false"
+                    )
+                    path.unlink()
+
+    def test_selected_and_reactor_symlinked_poms_disable_cache(self) -> None:
+        """A symlinked POM cannot redirect startup or module resolution."""
+        script = self.scripts(MAVEN)["Prepare Maven dependency cache"]
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            workspace, env = self.fixture(root)
+            nested = workspace / "entry"
+            nested.mkdir()
+            target = workspace / "shared-pom.xml"
+            target.write_text(
+                "<project><modelVersion>4.0.0</modelVersion></project>",
+                encoding="utf-8",
+            )
+            selected = nested / "pom.xml"
+            selected.symlink_to(target)
+            rejected = run_script(
+                script,
+                {**env, "PATH_PREFIX": "entry"},
+                cwd=workspace,
+            )
+            self.assertTrue(rejected.passed, rejected.log)
+            self.assertEqual(self.last_output(rejected, "eligible"), "false")
+
+            selected.unlink()
+            (workspace / "pom.xml").write_text(
+                "<project><modules><module>child</module></modules></project>",
+                encoding="utf-8",
+            )
+            child = workspace / "child"
+            child.mkdir()
+            reactor_target = workspace / "reactor-pom.xml"
+            reactor_target.write_text("<project/>", encoding="utf-8")
+            (child / "pom.xml").symlink_to(reactor_target)
+            rejected_reactor = run_script(script, env, cwd=workspace)
+            self.assertTrue(rejected_reactor.passed, rejected_reactor.log)
+            self.assertEqual(
+                self.last_output(rejected_reactor, "eligible"), "false"
+            )
+
+    def test_keys_partition_configuration_and_include_reactor_poms(
+        self,
+    ) -> None:
+        """POM bytes alter only the exact key; other dimensions partition."""
+        script = self.scripts(MAVEN)["Prepare Maven dependency cache"]
+        with tempfile.TemporaryDirectory() as scratch:
+            workspace, env = self.fixture(Path(scratch))
+            child = workspace / "child"
+            child.mkdir()
+            child_pom = child / "pom.xml"
+            child_pom.write_text("<project/>", encoding="utf-8")
+            (workspace / "pom.xml").write_text(
+                "<project><modules><module>child</module></modules></project>",
+                encoding="utf-8",
+            )
+            first = run_script(script, env, cwd=workspace)
+            child_pom.write_text(
+                "<project><name>updated</name></project>", encoding="utf-8"
+            )
+            changed_pom = run_script(script, env, cwd=workspace)
+            self.assertNotEqual(
+                self.last_output(first, "key"),
+                self.last_output(changed_pom, "key"),
+            )
+            self.assertEqual(
+                self.last_output(first, "restore_prefix"),
+                self.last_output(changed_pom, "restore_prefix"),
+            )
+            changed_runner = run_script(
+                script, {**env, "RUNNER_ARCH": "ARM64"}, cwd=workspace
+            )
+            self.assertNotEqual(
+                self.last_output(first, "restore_prefix"),
+                self.last_output(changed_runner, "restore_prefix"),
+            )
+            for name, value in (
+                ("MAVEN_VERSION", "4.0.0-rc-7"),
+                ("JAVA_VERSION", "21"),
+                ("RUNNER_OS", "macOS"),
+                ("CHECKOUT_REPOSITORY", "org/another-fixture"),
+            ):
+                with self.subTest(partition=name):
+                    changed = run_script(
+                        script, {**env, name: value}, cwd=workspace
+                    )
+                    self.assertNotEqual(
+                        self.last_output(first, "restore_prefix"),
+                        self.last_output(changed, "restore_prefix"),
+                    )
+            changed_namespace = run_script(
+                script, {**env, "CACHE_NAMESPACE": "other-v1"}, cwd=workspace
+            )
+            self.assertNotEqual(
+                self.last_output(first, "restore_prefix"),
+                self.last_output(changed_namespace, "restore_prefix"),
+            )
+            child_prefix = run_script(
+                script, {**env, "PATH_PREFIX": "child"}, cwd=workspace
+            )
+            self.assertNotEqual(
+                self.last_output(first, "restore_prefix"),
+                self.last_output(child_prefix, "restore_prefix"),
+            )
+            (workspace / "pom.xml").unlink()
+            rejected = run_script(script, env, cwd=workspace)
+            self.assertEqual(self.last_output(rejected, "eligible"), "false")
+
+    def test_keys_include_auto_discovered_children_of_sibling_aggregators(
+        self,
+    ) -> None:
+        """Sibling aggregator's discovered children affect the key."""
+        script = self.scripts(MAVEN)["Prepare Maven dependency cache"]
+        with tempfile.TemporaryDirectory() as scratch:
+            workspace, env = self.fixture(Path(scratch))
+            entry = workspace / "entry"
+            entry.mkdir()
+            shared = workspace / "shared"
+            shared.mkdir()
+            child = shared / "child"
+            child.mkdir()
+            (entry / "pom.xml").write_text(
+                "<project><modules><module>../shared</module></modules></project>",
+                encoding="utf-8",
+            )
+            (shared / "pom.xml").write_text(
+                "<project><modelVersion>4.1.0</modelVersion></project>",
+                encoding="utf-8",
+            )
+            child_pom = child / "pom.xml"
+            child_pom.write_text(
+                "<project><artifactId>before</artifactId></project>",
+                encoding="utf-8",
+            )
+            selected = {**env, "PATH_PREFIX": "entry"}
+            first = run_script(script, selected, cwd=workspace)
+            self.assertEqual(self.last_output(first, "eligible"), "true")
+            child_pom.write_text(
+                "<project><artifactId>after</artifactId></project>",
+                encoding="utf-8",
+            )
+            changed_child = run_script(script, selected, cwd=workspace)
+            self.assertNotEqual(
+                self.last_output(first, "key"),
+                self.last_output(changed_child, "key"),
+            )
+
+    def test_symlinked_children_of_sibling_aggregators_disable_cache(
+        self,
+    ) -> None:
+        """A discovered POM below a sibling aggregator cannot be symlinked."""
+        script = self.scripts(MAVEN)["Prepare Maven dependency cache"]
+        with tempfile.TemporaryDirectory() as scratch:
+            workspace, env = self.fixture(Path(scratch))
+            entry = workspace / "entry"
+            entry.mkdir()
+            shared = workspace / "shared"
+            shared.mkdir()
+            child = shared / "child"
+            child.mkdir()
+            (entry / "pom.xml").write_text(
+                "<project><modules><module>../shared</module></modules></project>",
+                encoding="utf-8",
+            )
+            (shared / "pom.xml").write_text("<project/>", encoding="utf-8")
+            target = workspace / "child-pom.xml"
+            target.write_text("<project/>", encoding="utf-8")
+            (child / "pom.xml").symlink_to(target)
+            rejected = run_script(
+                script, {**env, "PATH_PREFIX": "entry"}, cwd=workspace
+            )
+            self.assertTrue(rejected.passed, rejected.log)
+            self.assertEqual(self.last_output(rejected, "eligible"), "false")
+
+    def test_keys_include_local_parent_poms_and_respect_relative_path(
+        self,
+    ) -> None:
+        """Local default and explicit parents fingerprint; empty disables."""
+        script = self.scripts(MAVEN)["Prepare Maven dependency cache"]
+        for relative_path, parent_name in (
+            (None, "pom.xml"),
+            ("../custom-parent.xml", "custom-parent.xml"),
+            ("", "pom.xml"),
+        ):
+            with (
+                self.subTest(relative_path=relative_path),
+                tempfile.TemporaryDirectory() as scratch,
+            ):
+                workspace, env = self.fixture(Path(scratch))
+                child = workspace / "child"
+                child.mkdir()
+                parent = workspace / parent_name
+                parent.write_text("<project><version>1</version></project>")
+                parent_element = (
+                    "<parent><groupId>org.fixture</groupId>"
+                    "<artifactId>parent</artifactId><version>1</version>"
+                )
+                if relative_path is not None:
+                    parent_element += (
+                        f"<relativePath>{relative_path}</relativePath>"
+                    )
+                parent_element += "</parent>"
+                child_pom = child / "pom.xml"
+                child_pom.write_text(
+                    f"<project>{parent_element}</project>", encoding="utf-8"
+                )
+                selected = {
+                    **env,
+                    "PATH_PREFIX": "child",
+                    "MVN_POM_FILE": "",
+                }
+                first = run_script(script, selected, cwd=workspace)
+                self.assertEqual(self.last_output(first, "eligible"), "true")
+                parent.write_text(
+                    "<project><version>2</version></project>",
+                    encoding="utf-8",
+                )
+                changed_parent = run_script(script, selected, cwd=workspace)
+                if relative_path == "":
+                    self.assertEqual(
+                        self.last_output(first, "key"),
+                        self.last_output(changed_parent, "key"),
+                    )
+                else:
+                    self.assertNotEqual(
+                        self.last_output(first, "key"),
+                        self.last_output(changed_parent, "key"),
+                    )
+
+    def test_keys_include_maven4_automatically_discovered_subprojects(
+        self,
+    ) -> None:
+        """An unlisted Maven 4 child POM participates in the fingerprint."""
+        script = self.scripts(MAVEN)["Prepare Maven dependency cache"]
+        with tempfile.TemporaryDirectory() as scratch:
+            workspace, env = self.fixture(Path(scratch))
+            (workspace / "pom.xml").write_text(
+                "<project><modelVersion>4.1.0</modelVersion></project>",
+                encoding="utf-8",
+            )
+            child = workspace / "child"
+            child.mkdir()
+            child_pom = child / "pom.xml"
+            child_pom.write_text(
+                "<project><modelVersion>4.1.0</modelVersion>"
+                "<artifactId>before</artifactId></project>",
+                encoding="utf-8",
+            )
+            first = run_script(script, env, cwd=workspace)
+            self.assertEqual(self.last_output(first, "eligible"), "true")
+            child_pom.write_text(
+                "<project><modelVersion>4.1.0</modelVersion>"
+                "<artifactId>after</artifactId></project>",
+                encoding="utf-8",
+            )
+            changed_child = run_script(script, env, cwd=workspace)
+            self.assertNotEqual(
+                self.last_output(first, "key"),
+                self.last_output(changed_child, "key"),
+            )
+
+    def test_symlinked_automatic_subprojects_disable_cache(self) -> None:
+        """Automatic discovery never fingerprints symlinked child POMs."""
+        script = self.scripts(MAVEN)["Prepare Maven dependency cache"]
+        with tempfile.TemporaryDirectory() as scratch:
+            workspace, env = self.fixture(Path(scratch))
+            child = workspace / "child"
+            child.mkdir()
+            target = workspace / "child-pom.xml"
+            target.write_text("<project/>", encoding="utf-8")
+            (child / "pom.xml").symlink_to(target)
+            rejected = run_script(script, env, cwd=workspace)
+            self.assertTrue(rejected.passed, rejected.log)
+            self.assertEqual(self.last_output(rejected, "eligible"), "false")
+
+    def test_push_requires_trigger_repo_and_checked_out_commit(self) -> None:
+        """Push caching requires the triggering repository and exact commit."""
+        script = self.scripts(MAVEN)["Prepare Maven dependency cache"]
+        with tempfile.TemporaryDirectory() as scratch:
+            workspace, env = self.fixture(Path(scratch))
+            subprocess.run(["git", "init", "-q", str(workspace)], check=True)
+            subprocess.run(
+                ["git", "-C", str(workspace), "config", "user.name", "Test"],
+                check=True,
+            )
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(workspace),
+                    "config",
+                    "user.email",
+                    "test@example.invalid",
+                ],
+                check=True,
+            )
+            subprocess.run(
+                ["git", "-C", str(workspace), "add", "pom.xml"], check=True
+            )
+            subprocess.run(
+                ["git", "-C", str(workspace), "commit", "-qm", "test"],
+                check=True,
+            )
+            commit = subprocess.run(
+                ["git", "-C", str(workspace), "rev-parse", "HEAD"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            Path(env["EVENT_PATH"]).write_text(
+                json.dumps({"repository": {"full_name": "org/workflows"}}),
+                encoding="utf-8",
+            )
+            push_env = {
+                **env,
+                "EVENT_NAME": "push",
+                "GITHUB_REF": "refs/heads/main",
+                "GITHUB_SHA": commit,
+                "CHECKOUT_REPOSITORY": "org/workflows",
+            }
+            self.assertEqual(
+                self.last_output(
+                    run_script(script, push_env, cwd=workspace), "eligible"
+                ),
+                "true",
+            )
+            stale = run_script(
+                script, {**push_env, "GITHUB_SHA": "b" * 40}, cwd=workspace
+            )
+            self.assertEqual(self.last_output(stale, "eligible"), "false")
+            other_repo = run_script(
+                script,
+                {**push_env, "CHECKOUT_REPOSITORY": "org/other"},
+                cwd=workspace,
+            )
+            self.assertEqual(self.last_output(other_repo, "eligible"), "false")
+
+    @staticmethod
+    def release_fixture(root: Path) -> dict[str, Path]:
+        """Create a local repository with trusted and excluded entries."""
+        source = root / "maven-repository"
+        runner_temp = root / "runner-temp"
+        runner_temp.mkdir()
+        stage = runner_temp / "stage"
+        m2repo = root / "checkout" / "m2repo"
+        m2repo.mkdir(parents=True)
+        (m2repo / "deployed.jar").write_bytes(b"deploy output")
+
+        def version(name: str, tracking: str) -> Path:
+            directory = source / "org/example/lib" / name
+            directory.mkdir(parents=True)
+            (directory / "_remote.repositories").write_text(
+                tracking, encoding="utf-8"
+            )
+            return directory
+
+        good = version(
+            "1.2.3",
+            "# resolver tracking\n"
+            "lib-1.2.3.jar>central=\n"
+            "lib-1.2.3.pom>central=\n"
+            "special.jar>central=\n",
+        )
+        (good / "lib-1.2.3.jar").write_bytes(b"remote jar")
+        (good / "lib-1.2.3.pom").write_bytes(b"remote pom")
+        (good / "lib-1.2.3.jar.sha1").write_bytes(b"checksum")
+        (good / "lib-1.2.3.jar.lastUpdated").write_text("failure")
+        (good / "lib-1.2.3.jar.part").write_bytes(b"partial")
+        (good / "maven-metadata.xml").write_text("<metadata/>")
+        snapshot = version(
+            "1.2.4-SNAPSHOT", "lib-1.2.4-SNAPSHOT.pom>central=\n"
+        )
+        (snapshot / "lib-1.2.4-SNAPSHOT.pom").write_bytes(b"snapshot")
+        local = version(
+            "2.0.0",
+            "lib-2.0.0.jar>central=\nlib-2.0.0.jar>=\n",
+        )
+        (local / "lib-2.0.0.jar").write_bytes(b"local reactor output")
+        malformed = version("3.0.0", "not-a-tracking-entry\n")
+        (malformed / "lib-3.0.0.jar").write_bytes(b"bad marker")
+        untracked = source / "org/example/lib/4.0.0"
+        untracked.mkdir(parents=True)
+        (untracked / "lib-4.0.0.jar").write_bytes(b"missing marker")
+        linked_tracking = version("5.0.0", "")
+        (linked_tracking / "lib-5.0.0.jar").write_bytes(b"linked marker")
+        (linked_tracking / "_remote.repositories").unlink()
+        (linked_tracking / "_remote.repositories").symlink_to(
+            good / "_remote.repositories"
+        )
+        (source / "settings.xml").write_text("<settings/>", encoding="utf-8")
+        (good / "linked.jar").symlink_to(good / "lib-1.2.3.jar")
+        (source / "org/example/linked-version").symlink_to(
+            good, target_is_directory=True
+        )
+        with contextlib.suppress(AttributeError, OSError):
+            os.mkfifo(good / "special.jar")
+        return {
+            "source": source,
+            "runner_temp": runner_temp,
+            "stage": stage,
+            "m2repo": m2repo,
+            "good": good,
+            "snapshot": snapshot,
+            "local": local,
+            "malformed": malformed,
+        }
+
+    def assert_exported_cache(
+        self,
+        fixture: dict[str, Path],
+        original: bytes,
+    ) -> None:
+        """Check release copying and preservation of other repository trees."""
+        stage = fixture["stage"]
+        m2repo = fixture["m2repo"]
+        good = fixture["good"]
+        snapshot = fixture["snapshot"]
+        local = fixture["local"]
+        malformed = fixture["malformed"]
+        self.assertEqual((good / "lib-1.2.3.jar").read_bytes(), original)
+        self.assertEqual(
+            (m2repo / "deployed.jar").read_bytes(), b"deploy output"
+        )
+        self.assertTrue((snapshot / "lib-1.2.4-SNAPSHOT.pom").is_file())
+        self.assertTrue((local / "lib-2.0.0.jar").is_file())
+        self.assertTrue((malformed / "lib-3.0.0.jar").is_file())
+        version_path = stage / "org/example/lib/1.2.3"
+        for name in (
+            "lib-1.2.3.jar",
+            "lib-1.2.3.pom",
+            "lib-1.2.3.jar.sha1",
+        ):
+            self.assertTrue((version_path / name).is_file())
+        for name in (
+            "lib-1.2.3.jar.lastUpdated",
+            "lib-1.2.3.jar.part",
+            "maven-metadata.xml",
+            "linked.jar",
+            "special.jar",
+        ):
+            self.assertFalse((version_path / name).exists())
+        self.assertFalse((stage / "org/example/linked-version").exists())
+        self.assertEqual(
+            (version_path / "_remote.repositories")
+            .read_text(encoding="utf-8")
+            .splitlines(),
+            ["lib-1.2.3.jar>central=", "lib-1.2.3.pom>central="],
+        )
+        for excluded in (
+            "org/example/lib/1.2.4-SNAPSHOT",
+            "org/example/lib/2.0.0",
+            "org/example/lib/3.0.0",
+            "org/example/lib/4.0.0",
+            "org/example/lib/5.0.0",
+            "settings.xml",
+        ):
+            self.assertFalse((stage / excluded).exists())
+
+    def test_filtered_cache_round_trip_preserves_only_remote_releases(
+        self,
+    ) -> None:
+        """Run the exporter/importer filter over actual artifact paths."""
+        scripts = self.scripts(MAVEN)
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            fixture = self.release_fixture(root)
+            source = fixture["source"]
+            runner_temp = fixture["runner_temp"]
+            stage = fixture["stage"]
+            good = fixture["good"]
+            original = (good / "lib-1.2.3.jar").read_bytes()
+            exported = run_script(
+                scripts["Export Maven dependency cache"],
+                {
+                    "CACHE_STAGE": str(stage),
+                    "MAVEN_REPO_LOCAL": str(source),
+                    "RUNNER_TEMP": str(runner_temp),
+                    "STARTED": str(int(time.time())),
+                    "JOB_LIMIT": "60",
+                },
+            )
+            self.assertTrue(exported.passed, exported.log)
+            self.assertEqual(self.last_output(exported, "exported"), "true")
+            self.assertGreater(
+                int(self.last_output(exported, "retained_count")), 0
+            )
+            self.assert_exported_cache(fixture, original)
+            destination = root / "imported-repository"
+            imported = run_script(
+                scripts["Import Maven dependency cache"],
+                {
+                    "CACHE_MODE": "import",
+                    "CACHE_STAGE": str(stage),
+                    "MAVEN_REPO_LOCAL": str(destination),
+                },
+            )
+            self.assertTrue(imported.passed, imported.log)
+            self.assertEqual(
+                (
+                    destination / "org/example/lib/1.2.3/lib-1.2.3.jar"
+                ).read_bytes(),
+                b"remote jar",
+            )
+            self.assertEqual(
+                (
+                    destination / "org/example/lib/1.2.3/lib-1.2.3.pom"
+                ).read_bytes(),
+                b"remote pom",
+            )
+            self.assertEqual(
+                (destination / "org/example/lib/1.2.3/_remote.repositories")
+                .read_text(encoding="utf-8")
+                .splitlines(),
+                ["lib-1.2.3.jar>central=", "lib-1.2.3.pom>central="],
+            )
+            self.assertFalse((destination / "org/example/lib/2.0.0").exists())
+            symlink_stage = root / "symlink-stage"
+            symlink_stage.symlink_to(stage, target_is_directory=True)
+            unsafe_import = run_script(
+                scripts["Import Maven dependency cache"],
+                {
+                    "CACHE_MODE": "import",
+                    "CACHE_STAGE": str(symlink_stage),
+                    "MAVEN_REPO_LOCAL": str(root / "unsafe-import"),
+                },
+            )
+            self.assertTrue(unsafe_import.passed, unsafe_import.log)
+            self.assertFalse((root / "unsafe-import").exists())
+            late_export = run_script(
+                scripts["Export Maven dependency cache"],
+                {
+                    "CACHE_STAGE": str(stage),
+                    "MAVEN_REPO_LOCAL": str(source),
+                    "RUNNER_TEMP": str(runner_temp),
+                    "STARTED": str(int(time.time()) - 3600),
+                    "JOB_LIMIT": "60",
+                },
+            )
+            self.assertTrue(late_export.passed, late_export.log)
+            self.assertEqual(
+                self.last_output(late_export, "exported"), "false"
+            )
+
+    def test_cache_transfer_failures_are_nonfatal(self) -> None:
+        """Missing or unsafe staging trees cannot import or save raw cache."""
+        scripts = self.scripts(MAVEN)
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            stage = root / "stage"
+            stage.mkdir()
+            (stage / "untrusted").write_text("raw", encoding="utf-8")
+            repo = root / "repo"
+            repo.mkdir()
+            other_temp = root / "different-temp"
+            other_temp.mkdir()
+            exported = run_script(
+                scripts["Export Maven dependency cache"],
+                {
+                    "CACHE_STAGE": str(stage),
+                    "MAVEN_REPO_LOCAL": str(repo),
+                    "RUNNER_TEMP": str(other_temp),
+                    "STARTED": str(int(time.time())),
+                    "JOB_LIMIT": "60",
+                },
+            )
+            self.assertTrue(exported.passed, exported.log)
+            self.assertEqual(self.last_output(exported, "exported"), "false")
+            self.assertEqual(
+                (stage / "untrusted").read_text(encoding="utf-8"), "raw"
+            )
+            imported = run_script(
+                scripts["Import Maven dependency cache"],
+                {
+                    "CACHE_MODE": "import",
+                    "CACHE_STAGE": str(root / "missing-cache"),
+                    "MAVEN_REPO_LOCAL": str(root / "normal-repository"),
+                },
+            )
+            self.assertTrue(imported.passed, imported.log)
+            self.assertFalse((root / "normal-repository").exists())
+            filtered_stage = root / "filtered-cache"
+            version = filtered_stage / "org/example/lib/1.0.0"
+            version.mkdir(parents=True)
+            (version / "_remote.repositories").write_text(
+                "lib-1.0.0.jar>central=\n", encoding="utf-8"
+            )
+            (version / "lib-1.0.0.jar").write_bytes(b"complete artifact")
+            blocked_repo = root / "blocked-repository"
+            artifact_target = (
+                blocked_repo / "org/example/lib/1.0.0/lib-1.0.0.jar"
+            )
+            artifact_target.mkdir(parents=True)
+            interrupted_import = run_script(
+                scripts["Import Maven dependency cache"],
+                {
+                    "CACHE_MODE": "import",
+                    "CACHE_STAGE": str(filtered_stage),
+                    "MAVEN_REPO_LOCAL": str(blocked_repo),
+                },
+            )
+            self.assertTrue(interrupted_import.passed, interrupted_import.log)
+            self.assertEqual(
+                list(artifact_target.parent.iterdir()), [artifact_target]
+            )
+
+    def test_public_fixture_matrices_are_the_only_cache_opt_ins(self) -> None:
+        """Public Maven matrices use bounded concurrency and unique keys."""
+        testing = load_workflow(TESTING)
+        for job_id, namespace in (
+            ("compatibility-verify", "public-fixture-verify-v1"),
+            ("compatibility-merge", "public-fixture-merge-v1"),
+        ):
+            job = job_of(testing, job_id)
+            self.assertEqual(text(job["strategy"].get("max-parallel")), "4")
+            self.assertEqual(
+                text(with_of(job).get("mvn_cache_namespace")), namespace
+            )
+            matrix = section(job["strategy"], "matrix")
+            self.assertEqual(set(matrix), {"maven", "java"})
+            self.assertEqual(
+                matrix["maven"],
+                "${{ fromJSON(needs.versions.outputs.maven) }}",
+            )
+            self.assertEqual(
+                matrix["java"], "${{ fromJSON(needs.versions.outputs.java) }}"
+            )
+            self.assertEqual(
+                text(with_of(job).get("artifact_suffix")),
+                "-maven-${{ matrix.maven.line }}-java-${{ matrix.java }}",
+            )
+        self.assertNotIn("workflow_dispatch", section(testing, "on"))
+        pass_through = with_of(job_of(testing, "maven-build-test"))
+        self.assertNotIn("mvn_cache_namespace", pass_through)
+        self.assertIn("maven.repo.local=", text(pass_through.get("mvn_opts")))
+        self.assertTrue(
+            text(pass_through.get("mvn_opts"))
+            .split("maven.repo.local=", 1)[1]
+            .split()[0]
+            .endswith("m2")
+        )
+        self.assertTrue(text(pass_through.get("env_vars")))
+        for path in (MAVEN, MERGE):
+            cache_input = section(load_workflow(path), "on")["workflow_call"][
+                "inputs"
+            ]["mvn_cache_namespace"]
+            self.assertEqual(cache_input["default"], "")
+            self.assertFalse(cache_input["required"])
 
 
 if __name__ == "__main__":

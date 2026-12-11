@@ -97,6 +97,15 @@ on:
         required: false
         type: string
         default: ''
+      mvn_cache_namespace:
+        description: >-
+          Opt into caching public release dependencies and plugins from
+          the default /tmp/r repository. Empty disables caching. Never
+          enable for private dependencies. Custom Maven configuration
+          skips caching. A new namespace invalidates existing entries.
+        required: false
+        type: string
+        default: ''
       mvn_pom_file:
         description: >-
           POM to build, relative to path_prefix (maven-build-action
@@ -954,6 +963,521 @@ jobs:
         with:
           path_prefix: ${{ steps.pom.outputs.metadata_path }}
 
+      # yamllint disable rule:line-length
+      - name: 'Prepare Maven dependency cache'
+        id: maven-cache-prepare
+        timeout-minutes: 2
+        continue-on-error: true
+        shell: bash
+        env:
+          CACHE_MODE: prepare
+          CACHE_NAMESPACE: ${{ inputs.mvn_cache_namespace }}
+          CACHE_STAGE: ${{ runner.temp }}/maven-dependency-cache
+          MAVEN_REPO_LOCAL: /tmp/r
+          WORKSPACE: ${{ github.workspace }}
+          CHECKOUT_REPOSITORY: ${{ inputs.repository || github.repository }}
+          TRIGGER_REPOSITORY: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_PATH: ${{ github.event_path }}
+          GITHUB_SHA: ${{ github.sha }}
+          GITHUB_REF: ${{ github.ref }}
+          MAVENRC_SYSTEM_PATH: /etc/mavenrc
+          MAVENRC_USR_LOCAL_PATH: /usr/local/etc/mavenrc
+          PATH_PREFIX: ${{ inputs.path_prefix }}
+          MVN_POM_FILE: ${{ inputs.mvn_pom_file }}
+          MVN_OPTS: ${{ inputs.mvn_opts }}
+          MVN_PARAMS: ${{ inputs.mvn_params }}
+          MVN_PROFILES: ${{ inputs.mvn_profiles }}
+          MVN_PHASES: clean install
+          ENV_VARS: ${{ inputs.env_vars }}
+          GLOBAL_SETTINGS_SET: ${{ secrets.maven_global_settings != '' }}
+          GERRIT_REFSPEC: ${{ inputs.gerrit_branch }}
+          MAVEN_VERSION: ${{ inputs.mvn_version }}
+          JAVA_VERSION: ${{ inputs.java_version != '' && inputs.java_version || steps.metadata.outputs.java_version || '21' }}
+          RUNNER_OS: ${{ runner.os }}
+          RUNNER_ARCH: ${{ runner.arch }}
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          def output(**values):
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as stream:
+                  for name, value in values.items():
+                      stream.write(f"{name}={value}\n")
+
+          def warn(message):
+              print(f"::warning::Maven dependency cache skipped: {message}")
+
+          def digest(value):
+              return hashlib.sha256(value.encode("utf-8")).hexdigest()[:20]
+
+          def inside(path, root):
+              try:
+                  path.relative_to(root)
+                  return True
+              except ValueError:
+                  return False
+
+          def without_symlink_components(path, root):
+              try:
+                  relative = path.relative_to(root)
+              except ValueError as exc:
+                  raise ValueError("a Maven path escapes the checkout") from exc
+              current = root
+              for component in relative.parts:
+                  if component == "..":
+                      current = current.parent
+                      if not inside(current, root):
+                          raise ValueError("a Maven path escapes the checkout")
+                      continue
+                  current = current / component
+                  if current.is_symlink():
+                      raise ValueError("a Maven path contains a symlink")
+              return current
+
+          def selected_poms(workspace):
+              prefix = os.environ.get("PATH_PREFIX", ".")
+              pom_name = os.environ.get("MVN_POM_FILE") or "pom.xml"
+              raw = Path(prefix) / pom_name
+              if "\n" in str(raw) or "\r" in str(raw):
+                  raise ValueError("the selected POM path contains a line break")
+              root = workspace.resolve(strict=True)
+              selected_path = without_symlink_components(root / raw, root)
+              first = selected_path.resolve(strict=True)
+              if not inside(first, root) or not first.is_file():
+                  raise ValueError("the selected POM is missing or outside the checkout")
+              paths = set()
+              processed = {}
+              pending = [(first, True)]
+              scanned_roots = []
+
+              def discovered_subprojects(aggregator):
+                  # Maven 4 can discover child projects without module declarations.
+                  for root in scanned_roots:
+                      if inside(aggregator.parent, root):
+                          return []
+                  scanned_roots.append(aggregator.parent)
+                  directories = [aggregator.parent]
+                  discovered = []
+                  while directories:
+                      directory = directories.pop()
+                      for entry in directory.iterdir():
+                          if entry.is_symlink():
+                              if entry.name == "pom.xml" or entry.is_dir():
+                                  raise ValueError(
+                                      "an automatically discovered POM path contains a symlink"
+                                  )
+                              continue
+                          if entry.is_dir():
+                              if entry.name not in {".git", "target"}:
+                                  directories.append(entry)
+                          elif (
+                              entry.name == "pom.xml"
+                              and entry.parent != aggregator.parent
+                          ):
+                              discovered.append(entry.resolve(strict=True))
+                  return discovered
+
+              while pending:
+                  pom, reactor = pending.pop()
+                  if pom in processed and (processed[pom] or not reactor):
+                      continue
+                  processed[pom] = reactor
+                  if not inside(pom, root) or not pom.is_file():
+                      raise ValueError("a reactor POM is missing or outside the checkout")
+                  if "\n" in str(pom) or "\r" in str(pom):
+                      raise ValueError("a reactor POM path contains a line break")
+                  paths.add(pom)
+                  try:
+                      tree = ET.parse(pom)
+                  except (ET.ParseError, OSError) as exc:
+                      raise ValueError("a reactor POM cannot be fingerprinted") from exc
+                  parent = next(
+                      (
+                          element for element in tree.getroot()
+                          if element.tag.rsplit("}", 1)[-1] == "parent"
+                      ),
+                      None,
+                  )
+                  if parent is not None:
+                      relative_path = next(
+                          (
+                              element.text for element in parent
+                              if element.tag.rsplit("}", 1)[-1] == "relativePath"
+                          ),
+                          "../pom.xml",
+                      )
+                      relative_path = (relative_path or "").strip()
+                      if "\n" in relative_path or "\r" in relative_path:
+                          raise ValueError("a Maven parent path contains a line break")
+                      if relative_path:
+                          raw_parent = pom.parent / relative_path
+                          try:
+                              parent_path = without_symlink_components(
+                                  raw_parent, root
+                              )
+                          except ValueError:
+                              if raw_parent.exists() or raw_parent.is_symlink():
+                                  raise
+                              parent_path = None
+                          if parent_path is not None:
+                              if parent_path.is_dir():
+                                  parent_path = without_symlink_components(
+                                      parent_path / "pom.xml", root
+                                  )
+                              if parent_path.is_file():
+                                  pending.append((parent_path.resolve(strict=True), False))
+                  if reactor:
+                      for element in tree.iter():
+                          if element.tag.rsplit("}", 1)[-1] not in {"module", "subproject"}:
+                              continue
+                          name = (element.text or "").strip()
+                          if not name or "\n" in name or "\r" in name:
+                              raise ValueError("a reactor module path is unsupported")
+                          module_path = without_symlink_components(
+                              pom.parent / name, root
+                          )
+                          module = module_path.resolve(strict=True)
+                          if module.is_dir():
+                              module_path = without_symlink_components(
+                                  module / "pom.xml", root
+                              )
+                              module = module_path.resolve(strict=True)
+                          if not inside(module, root) or not module.is_file():
+                              raise ValueError("a reactor module POM is missing or outside the checkout")
+                          pending.append((module, True))
+                      pending.extend(
+                          (subproject, True)
+                          for subproject in discovered_subprojects(pom)
+                      )
+              return root, first, sorted(paths)
+
+          def main():
+              mode = os.environ.get("CACHE_MODE", "")
+              stage = Path(os.environ["CACHE_STAGE"])
+              repo = Path(os.environ["MAVEN_REPO_LOCAL"])
+              if mode != "prepare":
+                  return 0
+              namespace = os.environ.get("CACHE_NAMESPACE", "")
+              output(eligible="false", key="", restore_prefix="")
+              if namespace == "":
+                  print("Maven dependency cache disabled (empty namespace).")
+                  return 0
+              if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", namespace) is None:
+                  warn("namespace is malformed")
+                  return 0
+              for name in ("MVN_OPTS", "MVN_PARAMS", "MVN_PROFILES"):
+                  if os.environ.get(name, ""):
+                      warn("custom Maven arguments are configured")
+                      return 0
+              if os.environ.get("MVN_PHASES", "clean install") != "clean install":
+                  warn("non-default Maven phases are configured")
+                  return 0
+              try:
+                  env_vars = os.environ.get("ENV_VARS", "")
+                  if env_vars not in ("", "{}") and json.loads(env_vars) != {}:
+                      warn("env_vars is not an empty JSON object")
+                      return 0
+              except (json.JSONDecodeError, TypeError):
+                  warn("env_vars is malformed")
+                  return 0
+              if os.environ.get("GLOBAL_SETTINGS_SET", "").lower() == "true":
+                  warn("Maven global settings are configured")
+                  return 0
+              if os.environ.get("GERRIT_REFSPEC", ""):
+                  warn("Gerrit change checkouts are unsupported")
+                  return 0
+              override_names = (
+                  "MAVEN_OPTS", "MAVEN_ARGS", "JAVA_TOOL_OPTIONS",
+                  "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS",
+                  "MAVEN_PROJECTBASEDIR", "MAVEN_USER_HOME",
+              )
+              if any(name in os.environ for name in override_names):
+                  warn("a Maven or JVM startup override is set")
+                  return 0
+              event_name = os.environ.get("EVENT_NAME", "")
+              if event_name not in {"pull_request", "push"}:
+                  warn("the event is not an ordinary pull request or branch push")
+                  return 0
+              if event_name == "push":
+                  if not os.environ.get("GITHUB_REF", "").startswith("refs/heads/"):
+                      warn("tag pushes are unsupported")
+                      return 0
+                  if os.environ.get("CHECKOUT_REPOSITORY") != os.environ.get("TRIGGER_REPOSITORY"):
+                      warn("the push checkout is not the triggering repository")
+                      return 0
+              try:
+                  event = json.loads(Path(os.environ["EVENT_PATH"]).read_text(encoding="utf-8"))
+                  event_repository = event.get("repository", {}).get("full_name", "")
+              except (OSError, json.JSONDecodeError, AttributeError):
+                  warn("the triggering repository could not be verified")
+                  return 0
+              if event_repository != os.environ.get("TRIGGER_REPOSITORY"):
+                  warn("the event repository does not match the workflow repository")
+                  return 0
+              try:
+                  workspace, selected, poms = selected_poms(Path(os.environ["WORKSPACE"]))
+              except (OSError, ValueError, RuntimeError):
+                  warn("the selected project or reactor POMs are unsupported")
+                  return 0
+              system_mavenrc = Path(os.environ["MAVENRC_SYSTEM_PATH"])
+              local_mavenrc = Path(os.environ["MAVENRC_USR_LOCAL_PATH"])
+              user_mavenrc = Path.home() / ".mavenrc"
+              if any(path.exists() or path.is_symlink() for path in (
+                  system_mavenrc, local_mavenrc, user_mavenrc
+              )):
+                  warn("Maven system or user startup configuration is present")
+                  return 0
+              # Maven reads .mvn startup files from the POM's ancestor directories.
+              ancestor = selected.parent
+              while inside(ancestor, workspace):
+                  custom = ancestor / ".mvn"
+                  if custom.exists() or custom.is_symlink():
+                      warn("custom Maven startup configuration is present")
+                      return 0
+                  if ancestor == workspace:
+                      break
+                  ancestor = ancestor.parent
+              if repo.is_symlink() or (repo.exists() and not repo.is_dir()):
+                  warn("the default local repository is not a plain directory")
+                  return 0
+              if repo.exists() and any(repo.iterdir()):
+                  warn("the default local repository is already populated")
+                  return 0
+              if stage.is_symlink() or (stage.exists() and not stage.is_dir()):
+                  warn("the cache staging path is not a plain directory")
+                  return 0
+              try:
+                  stage_root = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
+                  if not inside(stage.resolve(strict=False), stage_root):
+                      warn("the cache staging directory is outside runner.temp")
+                      return 0
+              except (OSError, ValueError):
+                  warn("the cache staging directory is unavailable")
+                  return 0
+              if event_name == "push":
+                  try:
+                      commit = subprocess.run(
+                          ["git", "-C", str(workspace), "rev-parse", "HEAD"],
+                          check=True, capture_output=True, text=True,
+                      ).stdout.strip()
+                  except (OSError, subprocess.CalledProcessError):
+                      warn("the checked-out commit could not be verified")
+                      return 0
+                  if commit != os.environ.get("GITHUB_SHA"):
+                      warn("the push checkout is not the triggering commit")
+                      return 0
+              fingerprint = hashlib.sha256()
+              for pom in poms:
+                  relative = pom.relative_to(workspace).as_posix()
+                  fingerprint.update(relative.encode("utf-8") + b"\0")
+                  fingerprint.update(pom.read_bytes())
+                  fingerprint.update(b"\0")
+              project = digest(
+                  "\0".join((
+                      os.environ.get("CHECKOUT_REPOSITORY", ""),
+                      selected.relative_to(workspace).as_posix(),
+                  ))
+              )
+              platform = digest(
+                  os.environ.get("RUNNER_OS", "") + "\0" +
+                  os.environ.get("RUNNER_ARCH", "")
+              )
+              maven = digest(os.environ.get("MAVEN_VERSION", ""))
+              java = digest(os.environ.get("JAVA_VERSION", ""))
+              partitions = (
+                  f"maven-deps-v1-{namespace}-{project}-{platform}-{maven}-{java}-"
+              )
+              key = partitions + fingerprint.hexdigest()[:24]
+              output(eligible="true", key=key, restore_prefix=partitions)
+              print("Maven dependency cache eligible; POM fingerprint is ready.")
+              return 0
+
+          sys.exit(main())
+          PY
+      # yamllint enable rule:line-length
+
+      - name: 'Restore Maven dependency cache'
+        id: maven-cache-restore
+        if: steps.maven-cache-prepare.outputs.eligible == 'true'
+        timeout-minutes: 3
+        continue-on-error: true
+        # yamllint disable-line rule:line-length
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ${{ runner.temp }}/maven-dependency-cache
+          key: ${{ steps.maven-cache-prepare.outputs.key }}
+          restore-keys: ${{ steps.maven-cache-prepare.outputs.restore_prefix }}
+
+      # yamllint disable rule:line-length
+      - name: 'Import Maven dependency cache'
+        id: maven-cache-import
+        if: ${{ steps.maven-cache-prepare.outputs.eligible == 'true' && steps.maven-cache-restore.outcome == 'success' }}
+        timeout-minutes: 2
+        continue-on-error: true
+        shell: bash
+        env:
+          CACHE_MODE: import
+          CACHE_STAGE: ${{ runner.temp }}/maven-dependency-cache
+          MAVEN_REPO_LOCAL: /tmp/r
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import stat
+          import sys
+          import tempfile
+          from pathlib import Path
+
+          TRACKING = re.compile(r"^([^>\s]+)>([^=\s]*)=$")
+          BASE = re.compile(r"^.+\.(?:jar|pom)$")
+          CHECKSUM = re.compile(r"^(.+\.(?:jar|pom))\.(?:md5|sha1|sha256|sha512)$")
+
+          def files(root):
+              for current, dirs, names in os.walk(root, followlinks=False):
+                  current_path = Path(current)
+                  dirs[:] = [name for name in dirs if not (current_path / name).is_symlink()]
+                  for name in names:
+                      path = current_path / name
+                      try:
+                          mode = path.lstat().st_mode
+                      except OSError:
+                          continue
+                      if stat.S_ISREG(mode):
+                          yield path
+
+          def filtered(source, destination):
+              retained = 0
+              by_version = {}
+              for path in files(source):
+                  relative = path.relative_to(source)
+                  if len(relative.parts) < 3 or relative.name == "_remote.repositories":
+                      continue
+                  if relative.parent.name.endswith("-SNAPSHOT"):
+                      continue
+                  by_version.setdefault(relative.parent, []).append(path)
+              for relative, candidates in by_version.items():
+                  tracking = source / relative / "_remote.repositories"
+                  try:
+                      if not stat.S_ISREG(tracking.lstat().st_mode):
+                          continue
+                      lines = tracking.read_text(encoding="utf-8").splitlines()
+                  except (OSError, UnicodeError):
+                      continue
+                  entries = []
+                  malformed = False
+                  local_install = False
+                  for line in lines:
+                      if not line or line.startswith("#"):
+                          continue
+                      match = TRACKING.fullmatch(line)
+                      if match is None or not BASE.fullmatch(match.group(1)):
+                          malformed = True
+                          break
+                      if match.group(2) == "":
+                          local_install = True
+                      else:
+                          entries.append((match.group(1), line))
+                  if malformed or local_install or not entries:
+                      continue
+                  present = {path.name for path in candidates}
+                  keep = {name for name, _ in entries if name in present}
+                  keep = {name for name in keep if BASE.fullmatch(name)}
+                  if not keep:
+                      continue
+                  directory = destination / relative
+                  directory.mkdir(parents=True, exist_ok=True)
+                  copied = set()
+                  for path in candidates:
+                      name = path.name
+                      base = name if BASE.fullmatch(name) else None
+                      checksum = CHECKSUM.fullmatch(name)
+                      associated = base in keep if base else (
+                          checksum is not None and checksum.group(1) in keep
+                      )
+                      if not associated:
+                          continue
+                      try:
+                          target = directory / name
+                          fd, temporary = tempfile.mkstemp(dir=directory)
+                          with os.fdopen(fd, "wb") as stream:
+                              stream.write(path.read_bytes())
+                          os.replace(temporary, target)
+                      except OSError:
+                          print("Maven dependency cache import stopped after an IO error.")
+                          return 0
+                      copied.add(name)
+                      retained += 1
+                  kept_entries = [line for name, line in entries if name in copied]
+                  if kept_entries:
+                      (directory / "_remote.repositories").write_text(
+                          "\n".join(kept_entries) + "\n", encoding="utf-8"
+                      )
+                      retained += 1
+              return retained
+
+          def main():
+              source = Path(os.environ["CACHE_STAGE"])
+              destination = Path(os.environ["MAVEN_REPO_LOCAL"])
+              if not source.is_dir() or source.is_symlink():
+                  print("Maven dependency cache import skipped (no safe staging tree).")
+                  return 0
+              with tempfile.TemporaryDirectory(dir=destination.parent) as scratch:
+                  safe = Path(scratch) / "filtered"
+                  safe.mkdir()
+                  count = filtered(source, safe)
+                  if count == 0:
+                      print("Maven dependency cache import found no eligible release artifacts.")
+                      return 0
+                  imported = []
+                  temporary = None
+                  try:
+                      paths = sorted(
+                          files(safe),
+                          key=lambda path: path.name == "_remote.repositories",
+                      )
+                      for path in paths:
+                          relative = path.relative_to(safe)
+                          target = destination / relative
+                          target.parent.mkdir(parents=True, exist_ok=True)
+                          fd, temporary = tempfile.mkstemp(dir=target.parent)
+                          with os.fdopen(fd, "wb") as stream:
+                              stream.write(path.read_bytes())
+                          os.replace(temporary, target)
+                          temporary = None
+                          imported.append(target)
+                  except OSError:
+                      rollback_failed = False
+                      if temporary is not None:
+                          try:
+                              os.unlink(temporary)
+                          except OSError:
+                              rollback_failed = True
+                      for path in reversed(imported):
+                          try:
+                              path.unlink()
+                          except OSError:
+                              rollback_failed = True
+                      if rollback_failed:
+                          print(
+                              "::warning::Maven cache import rollback was incomplete."
+                          )
+                      print("Maven dependency cache import stopped after an IO error.")
+                      return 0
+              print(f"Imported {count} filtered Maven cache file(s).")
+              return 0
+
+          sys.exit(main())
+          PY
+      # yamllint enable rule:line-length
+
       # The metadata fetch runs Maven before maven-build-action
       # provisions its toolchain, so set up the same JDK and Maven
       # first, with the installers and pins maven-build-action v0.5.3
@@ -1573,6 +2097,183 @@ jobs:
           overwrite: ${{ inputs.artifact_suffix != '' }}
           retention-days: '3'
           fail-on-empty: 'true'
+
+      # yamllint disable rule:line-length
+      - name: 'Export Maven dependency cache'
+        id: maven-cache-export
+        if: ${{ success() && steps.maven-cache-prepare.outputs.eligible == 'true' && steps.maven-cache-restore.outcome == 'success' && steps.maven-cache-restore.outputs.cache-hit != 'true' }}
+        timeout-minutes: 2
+        continue-on-error: true
+        shell: bash
+        env:
+          CACHE_STAGE: ${{ runner.temp }}/maven-dependency-cache
+          MAVEN_REPO_LOCAL: /tmp/r
+          RUNNER_TEMP: ${{ runner.temp }}
+          STARTED: ${{ steps.job-start.outputs.epoch }}
+          JOB_LIMIT: ${{ inputs.build_timeout_minutes }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import shutil
+          import stat
+          import sys
+          import tempfile
+          import time
+          from pathlib import Path
+
+          TRACKING = re.compile(r"^([^>\s]+)>([^=\s]*)=$")
+          BASE = re.compile(r"^.+\.(?:jar|pom)$")
+          CHECKSUM = re.compile(r"^(.+\.(?:jar|pom))\.(?:md5|sha1|sha256|sha512)$")
+
+          def output(**values):
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as stream:
+                  for name, value in values.items():
+                      stream.write(f"{name}={value}\n")
+
+          def files(root):
+              for current, dirs, names in os.walk(root, followlinks=False):
+                  current_path = Path(current)
+                  dirs[:] = [name for name in dirs if not (current_path / name).is_symlink()]
+                  for name in names:
+                      path = current_path / name
+                      try:
+                          mode = path.lstat().st_mode
+                      except OSError:
+                          continue
+                      if stat.S_ISREG(mode):
+                          yield path
+
+          def filtered(source, destination):
+              retained = 0
+              by_version = {}
+              for path in files(source):
+                  relative = path.relative_to(source)
+                  if len(relative.parts) < 3 or relative.name == "_remote.repositories":
+                      continue
+                  if relative.parent.name.endswith("-SNAPSHOT"):
+                      continue
+                  by_version.setdefault(relative.parent, []).append(path)
+              for relative, candidates in by_version.items():
+                  tracking = source / relative / "_remote.repositories"
+                  try:
+                      if not stat.S_ISREG(tracking.lstat().st_mode):
+                          continue
+                      lines = tracking.read_text(encoding="utf-8").splitlines()
+                  except (OSError, UnicodeError):
+                      continue
+                  entries = []
+                  malformed = False
+                  local_install = False
+                  for line in lines:
+                      if not line or line.startswith("#"):
+                          continue
+                      match = TRACKING.fullmatch(line)
+                      if match is None or not BASE.fullmatch(match.group(1)):
+                          malformed = True
+                          break
+                      if match.group(2) == "":
+                          local_install = True
+                      else:
+                          entries.append((match.group(1), line))
+                  if malformed or local_install or not entries:
+                      continue
+                  present = {path.name for path in candidates}
+                  keep = {name for name, _ in entries if name in present}
+                  if not keep:
+                      continue
+                  directory = destination / relative
+                  directory.mkdir(parents=True, exist_ok=True)
+                  copied = set()
+                  for path in candidates:
+                      name = path.name
+                      base = name if BASE.fullmatch(name) else None
+                      checksum = CHECKSUM.fullmatch(name)
+                      if not (base in keep if base else (
+                          checksum is not None and checksum.group(1) in keep
+                      )):
+                          continue
+                      target = directory / name
+                      fd, temporary = tempfile.mkstemp(dir=directory)
+                      try:
+                          with os.fdopen(fd, "wb") as stream:
+                              stream.write(path.read_bytes())
+                          os.replace(temporary, target)
+                      except OSError:
+                          try:
+                              os.unlink(temporary)
+                          except OSError:
+                              pass
+                          return 0
+                      copied.add(name)
+                      retained += 1
+                  kept_entries = [line for name, line in entries if name in copied]
+                  if kept_entries:
+                      (directory / "_remote.repositories").write_text(
+                          "\n".join(kept_entries) + "\n", encoding="utf-8"
+                      )
+                      retained += 1
+              return retained
+
+          def main():
+              output(exported="false")
+              elapsed = (int(time.time()) - int(os.environ["STARTED"]) + 59) // 60
+              remaining = int(float(os.environ["JOB_LIMIT"])) - elapsed - 5
+              if remaining < 5:
+                  print("::warning::Maven dependency cache export skipped (insufficient job time).")
+                  return 0
+              source = Path(os.environ["MAVEN_REPO_LOCAL"])
+              stage = Path(os.environ["CACHE_STAGE"])
+              runner_temp = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
+              if source.is_symlink() or not source.is_dir():
+                  print("::warning::Maven dependency cache export skipped (no safe local repository).")
+                  return 0
+              if stage.parent.resolve(strict=True) != runner_temp or stage == runner_temp:
+                  print("::warning::Maven dependency cache export skipped (unsafe staging path).")
+                  return 0
+              fresh = Path(tempfile.mkdtemp(prefix="maven-cache-fresh-", dir=runner_temp))
+              count = filtered(source, fresh)
+              if count == 0:
+                  shutil.rmtree(fresh)
+                  print("Maven dependency cache export skipped (no eligible release artifacts).")
+                  return 0
+              backup = None
+              try:
+                  if stage.exists() or stage.is_symlink():
+                      backup = Path(tempfile.mkdtemp(prefix="maven-cache-old-", dir=runner_temp))
+                      backup.rmdir()
+                      os.replace(stage, backup)
+                  os.replace(fresh, stage)
+              except OSError:
+                  if backup is not None and backup.exists() and not stage.exists():
+                      os.replace(backup, stage)
+                  if fresh.exists():
+                      shutil.rmtree(fresh)
+                  print("::warning::Maven dependency cache export skipped (staging IO error).")
+                  return 0
+              if backup is not None:
+                  if backup.is_dir() and not backup.is_symlink():
+                      shutil.rmtree(backup)
+                  else:
+                      backup.unlink(missing_ok=True)
+              output(exported="true", retained_count=str(count))
+              print(f"Exported {count} filtered Maven cache file(s).")
+              return 0
+
+          sys.exit(main())
+          PY
+      # yamllint enable rule:line-length
+
+      - name: 'Save Maven dependency cache'
+        # yamllint disable-line rule:line-length
+        if: ${{ success() && steps.maven-cache-prepare.outputs.eligible == 'true' && steps.maven-cache-restore.outcome == 'success' && steps.maven-cache-restore.outputs.cache-hit != 'true' && steps.maven-cache-export.outcome == 'success' && steps.maven-cache-export.outputs.exported == 'true' }}
+        timeout-minutes: 3
+        continue-on-error: true
+        # yamllint disable-line rule:line-length
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ${{ runner.temp }}/maven-dependency-cache
+          key: ${{ steps.maven-cache-prepare.outputs.key }}
 
       # A caller running several calls in one run reads the JDK from
       # the deployed jars, but nothing the lane uploads records which

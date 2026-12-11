@@ -1390,6 +1390,7 @@ jobs:
       pull-requests: read  # repository-metadata-action queries PR data
     strategy:
       fail-fast: false
+      max-parallel: 4
       matrix:
         maven: ${{ fromJSON(needs.versions.outputs.maven) }}
         java: ${{ fromJSON(needs.versions.outputs.java) }}
@@ -1399,6 +1400,7 @@ jobs:
       java_version: ${{ matrix.java }}
       mvn_version: ${{ matrix.maven.version }}
       artifact_suffix: '-maven-${{ matrix.maven.line }}-java-${{ matrix.java }}'
+      mvn_cache_namespace: 'public-fixture-verify-v1'
       grype_enabled: false
       cbom_enabled: false
 
@@ -1415,6 +1417,7 @@ jobs:
       pull-requests: read  # repository-metadata-action queries PR data
     strategy:
       fail-fast: false
+      max-parallel: 4
       matrix:
         maven: ${{ fromJSON(needs.versions.outputs.maven) }}
         java: ${{ fromJSON(needs.versions.outputs.java) }}
@@ -1427,6 +1430,7 @@ jobs:
       java_version: ${{ matrix.java }}
       mvn_version: ${{ matrix.maven.version }}
       artifact_suffix: '-maven-${{ matrix.maven.line }}-java-${{ matrix.java }}'
+      mvn_cache_namespace: 'public-fixture-merge-v1'
       sbom_enabled: false
 
   # A matrix of reusable workflow calls hands its caller one cell's
