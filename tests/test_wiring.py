@@ -56,16 +56,17 @@ import unittest
 from collections.abc import Callable
 from pathlib import Path
 
-from action_pins import BUILD_ARTIFACT_ACTION, GRYPE_ACTION
 from guards import needs_runner_tools, run_script
 from helpers import (
     BUDGET,
+    BUILD_ARTIFACT_ACTION,
     CHECKOUT_ACTIONS,
     CLEAN,
     ENV_GUARD,
     EXPAND,
     GERRIT_CHECKOUT,
     GRADLE,
+    GRYPE_ACTION,
     INIT_STEP,
     LANDED,
     LOCATE,
@@ -150,8 +151,6 @@ JDK_PLACEMENTS: tuple[Placement, ...] = (
     (GRADLE, "Build with Gradle", JDK_CHECK, RECORD),
 )
 
-# gha-workflow-linter: pin-policy-ok -- vendored script source commit
-EXPAND_PIN = "1de87fd734620335eeae65933795f226c0d8a24e"
 EXPAND_VENDORED = (
     ".github/scripts/vendor/maven-build-action/expand-workspace-vars.sh"
 )
@@ -1577,28 +1576,12 @@ class PlaceholderExpansion(GuardCase):
 
     maven-build-action expands workspace placeholders in mvn-opts and
     mvn-params; the merge lane repeats the expansion for the fetch and
-    the SBOM. Its function must stay the pinned action's: the vendored
-    copy is that action's script at the SHA below, and moving the pin
-    without refreshing the copy fails here.
+    the SBOM. The pin policy couples the vendored script to the action
+    pin; these tests compare and exercise the merge lane's function.
     """
 
     workflow = MERGE
     step = EXPAND
-
-    def check_pin(self, merge_text: str) -> None:
-        """Fail unless every maven-build-action use is at the vendored pin."""
-        pins = set(
-            re.findall(
-                r"lfreleng-actions/maven-build-action@[0-9a-f]*", merge_text
-            )
-        )
-        self.assertEqual(
-            pins,
-            {f"lfreleng-actions/maven-build-action@{EXPAND_PIN}"},
-            f"{MERGE}: maven-build-action is not pinned to {EXPAND_PIN};"
-            f" refresh {EXPAND_VENDORED} from the new pin and update"
-            " EXPAND_PIN",
-        )
 
     def check_function_matches(self, merge: Workflow) -> None:
         """Fail unless the lane's function is the vendored one."""
@@ -1611,15 +1594,6 @@ class PlaceholderExpansion(GuardCase):
             vendored,
             f"{MERGE}: '{EXPAND}' differs from {EXPAND_VENDORED}",
         )
-
-    def test_pinned_to_the_vendored_sha(self) -> None:
-        """The lane pins maven-build-action at the vendored script's SHA."""
-        self.check_pin(read_text(MERGE))
-
-    def test_a_moved_pin_fails(self) -> None:
-        """A second pin, or a moved one, fails the check."""
-        moved = read_text(MERGE).replace(EXPAND_PIN, "0" * 40, 1)
-        self.assert_check_fails(self.check_pin, moved)
 
     def test_function_matches_the_vendored_copy(self) -> None:
         """The lane's expand_workspace_vars is the vendored one."""

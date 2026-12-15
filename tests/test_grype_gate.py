@@ -17,9 +17,7 @@ dependency files, so these tests hold it in place:
   that one action and nothing else; the verify lanes'
   grype_dependency_ecosystems check accepts each allowed value and
   rejects a typo, run as extracted from the workflows;
-- every repository-metadata-action call shares one full commit SHA
-  pin with a version comment no older than the floor, and no
-  workflow calls dependency-change-action directly, reads its
+- no workflow calls dependency-change-action directly, reads its
   sidecar, or keeps a dependency-change job;
 - each verify lane's repository-metadata job detects with its own
   step, only under grype_gate_when: dependencies-changed with Grype
@@ -64,13 +62,13 @@ import unittest
 from typing import Any, ClassVar, cast
 from unittest import mock
 
-from action_pins import GRYPE_ACTION, action_uses, check_pins, check_repinned
 from guards import needs_runner_tools, run_script
 from helpers import (
     CHECKOUT_ACTIONS,
     ECOSYSTEMS_VALIDATE,
     GATE_VALIDATE,
     GRADLE,
+    GRYPE_ACTION,
     MAVEN,
     MERGE,
     TESTING,
@@ -101,13 +99,6 @@ LANES = (MAVEN, GRADLE)
 PRESETS = {MAVEN: "maven", GRADLE: "gradle"}
 
 META_ACTION = "lfreleng-actions/repository-metadata-action"
-# The oldest release the workflows may pin. v0.5.4 is the release the
-# lanes' dependency_* detection inputs were verified against; an older
-# one may not take them. The tests name no exact pin, so a Dependabot
-# bump that moves every call to one newer release passes untouched.
-META_FLOOR = (0, 5, 4)
-# The files that call the action, each once, all at one pin.
-META_FILES = (*LANES, MERGE, TESTING)
 # The detector the lanes called before repository-metadata-action took
 # detection over; no workflow may call it, or read its sidecar, now.
 OLD_DETECTOR = "lfreleng-actions/dependency-change-action@"
@@ -304,12 +295,8 @@ COMMIT = re.compile(r"^[0-9a-f]{40}$")
 
 
 def lanes_meta_uses() -> str:
-    """Return the uses: value at the lanes' repository-metadata pin.
-
-    Read from the Maven lane; MetadataDetection holds every file that
-    calls the action to that one pin.
-    """
-    return action_uses(META_ACTION, read_text(MAVEN))
+    """Return the Maven lane's repository-metadata step's uses: value."""
+    return uses_of(step_of(job_of(load_workflow(MAVEN), META_JOB), META_STEP))
 
 
 def mutated(workflow: Workflow) -> Workflow:
@@ -986,30 +973,13 @@ class GateValidateCheck(ContractCase):
 
 
 class MetadataDetection(ContractCase):
-    """Detection in the repository-metadata job: pin, inputs and output."""
-
-    def check_pins(self, paths: tuple[str, ...]) -> None:
-        """Fail unless the files call the action once each, at one pin."""
-        check_pins(
-            META_ACTION,
-            {path: read_text(path) for path in paths},
-            META_FLOOR,
-            dict.fromkeys(paths, 1),
-        )
-
-    def check_repinned(self, pins: dict[str, str]) -> None:
-        """Run check_pins with each named file's pin and comment replaced.
-
-        ``pins`` maps a file to the text that follows '@' in its call.
-        """
-        check_repinned(
-            META_ACTION, dict.fromkeys(META_FILES, 1), META_FLOOR, pins
-        )
+    """Detection in the repository-metadata job: action, inputs and output."""
 
     def check_step(self, workflow: Workflow, preset: str) -> None:
         """Fail unless the metadata step detects with the lane's inputs."""
         step = step_of(job_of(workflow, META_JOB), META_STEP)
         self.assertEqual(text(step.get("id")), META_STEP_ID, "step id")
+        self.assertTrue(is_action(step, META_ACTION), f"'{META_STEP}' uses")
         self.assertEqual(
             uses_of(step), lanes_meta_uses(), f"'{META_STEP}' uses"
         )
@@ -1096,19 +1066,6 @@ class MetadataDetection(ContractCase):
             f"{path} still has a {OLD_JOB} job",
         )
 
-    def test_the_pin_appears_once_with_its_comment(self) -> None:
-        """Each workflow calls the action once, all at one valid pin."""
-        self.check_pins(META_FILES)
-
-    def test_a_bump_of_every_call_passes(self) -> None:
-        """Every call moved to one newer release passes the check."""
-        self.check_repinned(dict.fromkeys(META_FILES, f"{'1' * 40}  # v0.6.0"))
-
-    def test_the_floor_itself_passes(self) -> None:
-        """Every call at the floor release passes the check."""
-        floor = "ff822d06a64404a54feb79f8e27b687cc76d1c83  # v0.5.4"
-        self.check_repinned(dict.fromkeys(META_FILES, floor))
-
     def test_the_step_detects_with_the_lanes_inputs(self) -> None:
         """Each lane's metadata step detects with the lane's inputs."""
         for lane in LANES:
@@ -1138,39 +1095,6 @@ class MetadataDetection(ContractCase):
         for path in (*LANES, MERGE, TESTING):
             with self.subTest(path=path):
                 self.check_no_old_wiring(path)
-
-    def test_a_copy_at_another_pin_fails(self) -> None:
-        """A second call at another pin fails the check."""
-        source = read_text(MAVEN) + f"\n# uses: {META_ACTION}@{'0' * 40}\n"
-        with mock.patch(f"{__name__}.read_text", return_value=source):
-            self.assert_check_fails(self.check_pins, (MAVEN,))
-
-    def test_one_file_at_another_pin_fails(self) -> None:
-        """One file at a pin the others do not share fails the check."""
-        pins = {GRADLE: f"{'1' * 40}  # v0.6.0"}
-        self.assert_check_fails(self.check_repinned, pins)
-
-    def test_the_old_pin_fails(self) -> None:
-        """Every call at v0.3.3, below the floor, fails the check."""
-        old = "2206d754f65f1a90f57b49be546712c5f594def2  # v0.3.3"
-        self.assert_check_fails(
-            self.check_repinned, dict.fromkeys(META_FILES, old)
-        )
-
-    def test_a_pin_without_its_comment_fails(self) -> None:
-        """Every call at a SHA with no version comment fails the check."""
-        self.assert_check_fails(
-            self.check_repinned, dict.fromkeys(META_FILES, "1" * 40)
-        )
-
-    def test_a_tag_or_short_ref_fails(self) -> None:
-        """Every call at a tag, branch or short SHA fails the check."""
-        for ref in ("v0.6.0", "main", "1" * 7):
-            with self.subTest(ref=ref):
-                self.assert_check_fails(
-                    self.check_repinned,
-                    dict.fromkeys(META_FILES, f"{ref}  # v0.6.0"),
-                )
 
     def test_detection_left_on_fails(self) -> None:
         """Detection on whatever the policy says fails the check."""

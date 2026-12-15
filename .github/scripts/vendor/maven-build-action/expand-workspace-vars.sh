@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2025 The Linux Foundation
+# vendored from lfreleng-actions/maven-build-action@1de87fd734620335eeae65933795f226c0d8a24e
 #
 # Defines expand_workspace_vars, sourced by the action steps that pass
 # arguments to Maven. It lives in a file rather than in each step

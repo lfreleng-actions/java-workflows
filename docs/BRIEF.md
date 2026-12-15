@@ -89,7 +89,7 @@ their own beside any `grype_dependency_patterns` the caller passes.
    action's `mvn-opts`, `mvn-pom-file` and `env-vars`. A composite
    action applies a default only when an input is absent, never when it
    arrives empty, so each empty value falls back to the action's own
-   default: the workflow restates v0.5.3's `mvn-opts` default (the
+   default: the workflow restates the action's `mvn-opts` default (the
    `/tmp/r` local repository and quiet transfer logging), `pom.xml`,
    and `{}`. A non-empty `mvn_opts` replaces that default rather than
    adding to it, as it does on the action. `env_vars` takes a JSON
@@ -303,8 +303,8 @@ that is not a JSON object. The ASCII rule closes a bypass: the action
 upper-cases with full Unicode case mapping, which maps some non-ASCII
 letters onto ASCII ones (`maven_arg` followed by U+017F exports as
 `MAVEN_ARGS`), while the guard's `ascii_upcase` leaves them. The name
-lists were last checked against `sbom-action` v0.9.0 and
-`maven-build-action` v0.5.6 and move with their pins.
+lists were checked against `sbom-action` v0.9.0 and the pinned
+`maven-build-action` release and move with their pins.
 
 `sbom-action` resolves `path_prefix/pom.xml` and rejects `-f`/`--file`
 in `maven_args`, because an alternate POM would escape the directory it
@@ -493,8 +493,9 @@ and the publish job writes to it.
    `${GITHUB_WORKSPACE}` in the options and parameters before Maven
    sees them, so a step before `fetch` expands the same ones, with a
    verbatim copy of that action's function, for `fetch` and the SBOM.
-   `tests/test_wiring.py` compares the copy with the script vendored from
-   the pinned action, and fails when the pin moves without it.
+   `tests/test_wiring.py` compares the copy with the vendored script.
+   `gha-pin-policy` fails when the action pin and the script's recorded
+   source commit disagree.
    `fetch` runs Maven as the deploy does: from the workspace root, with
    `-f` naming `<path_prefix>/<pom>`. Maven finds `.mvn` from the POM's
    directory either way, but resolves relative paths inside
@@ -512,13 +513,13 @@ and the publish job writes to it.
    downloads separately; cache code never reads or writes `m2repo`.
    Any custom arguments, settings, environment or Maven startup
    configuration skips caching without changing the fetch or deploy.
-8. `maven-build-action` v0.5.3 with `mvn-phases: deploy`,
+8. `maven-build-action` with `mvn-phases: deploy`,
    deploying to its fixed `m2repo` and leaving the seeded metadata in
    place. It leaves out `clean`, which a `maven-clean-plugin` fileset
    could turn on the seeded metadata, and which has nothing to remove:
    the job starts from a fresh checkout, `actions/checkout` removes
    untracked build output from a reused workspace, and the job refuses
-   a checkout holding an `m2repo`. v0.5.3 sets the deploy repository
+   a checkout holding an `m2repo`. The action sets the deploy repository
    after every caller argument and refuses a caller's own naming
    anywhere else, so no input can redirect the deploy. `run-jacoco`
    and `artifact-upload` are off: coverage belongs to the verify lane,
@@ -816,9 +817,9 @@ The lane pins released versions of the building blocks it depends on:
 | -------------------------------- | ------- | ------------------------------------------------------------------------------ |
 | `maven-snapshot-metadata-action` | v0.1.0  | `fetch`, and `prune` refusing coordinates `fetch` did not read                 |
 | `nexus-publish-action`           | v1.3.0  | Retries, metadata last and held back; `dry_run`                                |
-| `maven-build-action`             | v0.5.3  | The tested `m2repo` contract; a deploy path callers cannot override            |
+| `maven-build-action`             | See pin | The tested `m2repo` contract; a deploy path callers cannot override            |
 | `credential-load-action`         | v2.0.4  | The publish credential, with `export_env: false`                               |
-| `build-artifact-action`          | v0.0.3  | The `m2repo` hand-off, packed and unpacked by artefact ID and digest           |
+| `build-artifact-action`          | See pin | The `m2repo` hand-off, packed and unpacked by artefact ID and digest           |
 
 <!-- markdownlint-enable MD013 -->
 
@@ -1165,6 +1166,10 @@ ecosystem), so a version list in this document would be stale within
 days of writing and would put every bump PR in conflict with the
 documentation. The `# vX.Y.Z` comment beside each `uses:` ref is the
 authoritative record.
+
+The `gha-pin-policy` hook enforces shared pins, the minimum versions in
+`.github/pin-policy.yaml`, and the coupling between the Maven build action
+pin and its vendored expansion script.
 
 ## Java, Maven and Gradle version coverage
 
