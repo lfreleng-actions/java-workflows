@@ -1,0 +1,14 @@
+---
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: 2026 The Linux Foundation
+
+minimums:
+  # Validate-only mode, escaped log values, and retried install.
+  lfreleng-actions/grype-scan-action: v0.6.2
+  # The release the merge lane was verified against.
+  lfreleng-actions/build-artifact-action: v0.1.1
+  # The dependency_* detection inputs.
+  lfreleng-actions/repository-metadata-action: v0.5.4
+couplings:
+  - action: lfreleng-actions/maven-build-action
+    path: .github/scripts/vendor/maven-build-action/expand-workspace-vars.sh

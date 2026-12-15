@@ -31,6 +31,8 @@ CHECKOUT_ACTIONS = (
     "lfreleng-actions/checkout-gerrit-change-action",
 )
 GERRIT_CHECKOUT = "lfreleng-actions/checkout-gerrit-change-action"
+BUILD_ARTIFACT_ACTION = "lfreleng-actions/build-artifact-action"
+GRYPE_ACTION = "lfreleng-actions/grype-scan-action"
 
 # The steps the tests run as extracted from the workflows.
 POM_GUARD = "Require the POM the SBOM resolves"
