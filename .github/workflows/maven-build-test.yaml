@@ -2200,7 +2200,7 @@ jobs:
         if: ${{ !cancelled() && inputs.sbom_enabled && inputs.sbom_source == 'generate' && steps.settings.outcome == 'success' }}
         timeout-minutes: ${{ inputs.sbom_timeout_minutes }}
         # yamllint disable-line rule:line-length
-        uses: lfreleng-actions/sbom-action@c72accdbe6dfdabcf1d21c617d23aef46ca785cd  # v0.10.2
+        uses: lfreleng-actions/sbom-action@64de1d9012753f5b31e8950fb222c7e8c476fd0c  # v0.10.3
         with:
           backend: 'cyclonedx'
           # Named rather than left to 'auto', so the lane states the
@@ -2249,7 +2249,7 @@ jobs:
         if: ${{ !cancelled() && inputs.sbom_enabled && inputs.sbom_source == 'build' && steps.build.outcome == 'success' }}
         timeout-minutes: ${{ inputs.sbom_timeout_minutes }}
         # yamllint disable-line rule:line-length
-        uses: lfreleng-actions/sbom-action@c72accdbe6dfdabcf1d21c617d23aef46ca785cd  # v0.10.2
+        uses: lfreleng-actions/sbom-action@64de1d9012753f5b31e8950fb222c7e8c476fd0c  # v0.10.3
         with:
           mode: 'merge'
           backend: 'cyclonedx'
