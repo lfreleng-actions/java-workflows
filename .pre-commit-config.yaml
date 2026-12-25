@@ -149,7 +149,7 @@ repos:
         # the yaml import has no source (reportMissingModuleSource);
         # a warning does not fail the hook.
         additional_dependencies:
-          - types-PyYAML==6.0.12.20261103
+          - types-PyYAML==6.0.12.20261217
 
   - repo: https://github.com/lfreleng-actions/gha-workflow-linter
     rev: 429636bd7e1772e7f92deb4e509a2031e6f4771b  # frozen: v1.16.0
